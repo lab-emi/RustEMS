@@ -35,3 +35,12 @@ All results below are backed by machine-readable Apple M6 receipts (`docs/benchm
 - **[Native KiCad RF PCB Extraction](kicad.md)** — S-expression parser, ROI halo cropping, pad deduplication, antipad holes, `kicad-cli pcb drc` qualification, and lossless back-annotation.
 - **[CLI Reference](cli.md)** — Unified `rustemx` subcommands (`solve`, `adjoint`, `calibrate`, `fit`, `cascade`, `inspect`, `backannotate`, `verify-s`) and `rusteda.v1` JSON contracts.
 - **[Apple M6 Benchmarks & 28 GHz LNA RSI](benchmarks.md)** — Complete same-host Apple M6 tables, Metal GPU vs. CPU breakdown, and black-box Palace/ngspice-47 signoff receipts.
+
+## v0.1 Qualification Scope, Known Limits & v0.2 Roadmap
+
+RustEMX v0.1 is certified for fast RFIC inductor/transformer/MIM-cap extraction, 3D bondwire modeling, native KiCad RF launch extraction/back-annotation, and closed-loop differentiable EM+SPICE optimization, with the following documented engineering boundaries:
+
+- **Thick-metal high-frequency Q & SRF**: Zero-thickness surface sheets match IC inductance to **`0.08%–0.95%`**, but overpredict high-frequency peak Q and SRF on thick `TopMetal2` spirals (`ihp_ind_1turn_oct` Q `+18.1%`; `ihp_ind_3turn_oct` Q `+30.8%`, SRF `+20.4%`) and underpredict `28–55 GHz` proximity resistance (`16%–37%`). In the v0.1 28 GHz LNA RSI showcase, collector tank damping was correspondingly bounded (`r_damp ≤ 380 Ω`).
+- **Electrically long distributed lines & phase velocity**: Against AWS Palace WavePorts, v0.1 exhibits `7°–29°` phase dispersion on electrically long distributed PCB/CPW lines (`10 mm` RO4350B microstrip/GCPW, 4L via transition, and `110 GHz` CPW). Use external 3D FEM (`AWS Palace`) for phase-critical distributed filters or couplers in v0.1.
+- **Large-board `pFFT` & GPU batching**: `pFFT` is verified for operator parity and `O(N log N)` scaling, while dense CPU/Metal LU (`Nb ≥ 768` GPU dispatch) remains the production solver for `Nb ≤ 3,000` meshes.
+- **v0.2 Development Tracks**: 3D finite-thickness metal sidewalls & volumetric eddy/proximity loss; conformal RWG/rooftop MPIE + modal WavePort SOC de-embedding; stratified multi-layer `pFFT` + batched Metal GPU acceleration (`10k–50k` unknowns); and algebraic Hamiltonian Vector Fitting passivity + real VNA/foundry silicon Sim-to-Real calibration.

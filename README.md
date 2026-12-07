@@ -73,10 +73,13 @@ python3 examples/ihp_28ghz_lna_rsi/signoff_external.py --order 2
 
 See [Architecture](docs/architecture.md), [EM Physics](docs/physics.md), [KiCad RF PCB Guide](docs/kicad.md), [CLI Reference](docs/cli.md), and [Apple M6 Benchmarks](docs/benchmarks.md).
 
-## Scope & Current Limits
+## Scope, v0.1 Known Limits & v0.2 Roadmap
 
 - **Planar & 2.5D/3D layered structures**: Designed for RFIC passives (spirals, transformers, baluns, MIM caps, CPWs), 3D bondwire arches, and multi-layer RF PCBs (microstrips, GCPWs, via transitions, launches). Arbitrary 3D coaxial connectors (such as 2.92 mm end-launch receptacles) are imported as pre-characterized Touchstone blocks and cascaded via `rustemx cascade` or `RustSpice`.
-- **External signoff**: All accuracy claims are audited against native black-box **AWS Palace v0.20.0** (3D FEM), **KLayout 0.30.13** (IHP SG13G2 DRC), **KiCad 9 `kicad-cli pcb drc`**, and **`ngspice-47` + OpenVAF OSDI**. Use external 3D FEM referees for final non-planar package/connector tapeout signoff.
+- **v0.1 Thick-metal high-frequency Q / SRF & distributed phase limits**: While v0.1 matches low-to-mid-band IC inductance to **`0.08%–0.95%`** and closes the 28 GHz LNA signoff to **`|ΔS21| = 0.396 dB`**, its zero-thickness sheet-surface formulation currently overpredicts multi-turn/thick-metal peak Q and SRF (`ihp_ind_1turn_oct` Q `+18.1%`; `ihp_ind_3turn_oct` Q `+30.8%`, SRF `+20.4%`) and exhibits `7°–29°` distributed phase dispersion against AWS Palace WavePorts on electrically long PCB/CPW lines (`10 mm` RO4350B microstrip/GCPW, `4L` via transition, and `110 GHz` CPW). In the v0.1 LNA RSI showcase, collector tank damping was therefore bounded (`r_damp ≤ 380 Ω`).
+- **v0.1 Large-board scaling & Sim-to-Real scope**: `pFFT` is verified for operator parity and `O(N log N)` scaling on synthetic/medium benchmarks, while dense direct LU (CPU multi-freq / Apple Metal GPU single-freq for `Nb ≥ 768`) remains the default production solver for `Nb ≤ 3,000`. v0.1 Sim-to-Real calibration is validated on synthetic hidden-parameter recovery rather than measured VNA/foundry silicon datasets.
+- **v0.2 Roadmap**: (1) 3D finite-thickness metal sidewall discretization & exact volumetric proximity/eddy loss; (2) conformal RWG/rooftop MPIE with modal WavePort SOC de-embedding & hybrid thick-dielectric DCIM; (3) stratified multi-layer `pFFT` + batched Metal GPU solver for `10k–50k`-unknown KiCad boards; and (4) algebraic Hamiltonian passivity enforcement for Vector Fitting plus public VNA/foundry silicon calibration and unconstrained high-Q LNA / 28 GHz KiCad filter RSI.
+- **External signoff**: All accuracy claims are audited against native black-box **AWS Palace v0.20.0** (3D FEM), **KLayout 0.30.13** (IHP SG13G2 DRC), **KiCad 9 `kicad-cli pcb drc`**, and **`ngspice-47` + OpenVAF OSDI**. Use external 3D FEM referees for final non-planar package/connector or phase-critical distributed tapeout signoff.
 
 ## License
 
