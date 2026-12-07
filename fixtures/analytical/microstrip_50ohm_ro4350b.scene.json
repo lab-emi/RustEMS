@@ -1,0 +1,168 @@
+{
+  "schema": "rustemx.scene.v1",
+  "name": "microstrip_50ohm_ro4350b",
+  "source": "synthetic",
+  "stackup": {
+    "schema": "rustemx.stackup.v1",
+    "name": "ro4350b-2l",
+    "domain": "pcb",
+    "bottom_boundary": "perfect_electric_conductor",
+    "top_boundary": "open_half_space",
+    "dielectrics": [
+      {
+        "name": "RO4350B_Core",
+        "z_bottom_nm": 0,
+        "z_top_nm": 254000,
+        "model": {
+          "kind": "djordjevic_sarkar",
+          "eps_r_ref": 3.66,
+          "tan_delta_ref": 0.0037,
+          "f_ref_hz": 10000000000.0,
+          "f_low_hz": 10000.0,
+          "f_high_hz": 1000000000000.0,
+          "sigma_s_per_m": 0.0
+        }
+      },
+      {
+        "name": "Air",
+        "z_bottom_nm": 254000,
+        "z_top_nm": 5000000,
+        "model": {
+          "kind": "constant",
+          "eps_r": 1.0,
+          "tan_delta": 0.0,
+          "sigma_s_per_m": 0.0
+        }
+      }
+    ],
+    "conductors": [
+      {
+        "name": "B.Cu",
+        "role": "plane",
+        "z_bottom_nm": -35000,
+        "thickness_nm": 35000,
+        "sigma_s_per_m": 58000000.0,
+        "roughness": {
+          "kind": "huray_snowball",
+          "snowball_radius_um": 0.5,
+          "surface_ratio": 1.5
+        },
+        "kicad_name": "B.Cu"
+      },
+      {
+        "name": "F.Cu",
+        "role": "signal",
+        "z_bottom_nm": 254000,
+        "thickness_nm": 35000,
+        "sigma_s_per_m": 58000000.0,
+        "roughness": {
+          "kind": "huray_snowball",
+          "snowball_radius_um": 0.5,
+          "surface_ratio": 1.5
+        },
+        "kicad_name": "F.Cu"
+      }
+    ],
+    "vias": [
+      {
+        "name": "ThruVia",
+        "lower_layer": "B.Cu",
+        "upper_layer": "F.Cu",
+        "z_bottom_nm": 0,
+        "thickness_nm": 254000,
+        "sigma_s_per_m": 58000000.0
+      }
+    ]
+  },
+  "conductors": [
+    {
+      "id": 1,
+      "net": "GND",
+      "layer": "B.Cu",
+      "polygon": {
+        "outer": [
+          {
+            "x": 0,
+            "y": -3000000
+          },
+          {
+            "x": 10000000,
+            "y": -3000000
+          },
+          {
+            "x": 10000000,
+            "y": 3000000
+          },
+          {
+            "x": 0,
+            "y": 3000000
+          }
+        ],
+        "holes": []
+      }
+    },
+    {
+      "id": 2,
+      "net": "RF",
+      "layer": "F.Cu",
+      "polygon": {
+        "outer": [
+          {
+            "x": 0,
+            "y": -260000
+          },
+          {
+            "x": 10000000,
+            "y": -260000
+          },
+          {
+            "x": 10000000,
+            "y": 260000
+          },
+          {
+            "x": 0,
+            "y": 260000
+          }
+        ],
+        "holes": []
+      },
+      "param_tag": "signal_trace"
+    }
+  ],
+  "vias": [],
+  "bondwires": [],
+  "ports": [
+    {
+      "index": 1,
+      "name": "P1",
+      "kind": "edge",
+      "z0_ohm": 50.0,
+      "positive": {
+        "layer": "F.Cu",
+        "center_nm": {
+          "x": 0,
+          "y": 0
+        },
+        "width_nm": 520000,
+        "direction_deg": 180.0,
+        "net": "RF"
+      }
+    },
+    {
+      "index": 2,
+      "name": "P2",
+      "kind": "edge",
+      "z0_ohm": 50.0,
+      "positive": {
+        "layer": "F.Cu",
+        "center_nm": {
+          "x": 10000000,
+          "y": 0
+        },
+        "width_nm": 520000,
+        "direction_deg": 0.0,
+        "net": "RF"
+      }
+    }
+  ]
+}

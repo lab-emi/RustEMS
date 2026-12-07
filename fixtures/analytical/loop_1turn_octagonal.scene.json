@@ -1,0 +1,484 @@
+{
+  "schema": "rustemx.scene.v1",
+  "name": "loop_1turn_octagonal",
+  "source": "synthetic",
+  "stackup": {
+    "schema": "rustemx.stackup.v1",
+    "name": "ihp-sg13g2",
+    "domain": "ic",
+    "bottom_boundary": "perfect_electric_conductor",
+    "top_boundary": "open_half_space",
+    "dielectrics": [
+      {
+        "name": "SiSubstrate",
+        "z_bottom_nm": -200000,
+        "z_top_nm": 0,
+        "model": {
+          "kind": "constant",
+          "eps_r": 11.9,
+          "tan_delta": 0.0,
+          "sigma_s_per_m": 2.0
+        }
+      },
+      {
+        "name": "SiO2",
+        "z_bottom_nm": 0,
+        "z_top_nm": 15730,
+        "model": {
+          "kind": "constant",
+          "eps_r": 4.1,
+          "tan_delta": 0.0005,
+          "sigma_s_per_m": 0.0
+        }
+      },
+      {
+        "name": "Passivation",
+        "z_bottom_nm": 15730,
+        "z_top_nm": 16130,
+        "model": {
+          "kind": "constant",
+          "eps_r": 6.6,
+          "tan_delta": 0.001,
+          "sigma_s_per_m": 0.0
+        }
+      },
+      {
+        "name": "Air",
+        "z_bottom_nm": 16130,
+        "z_top_nm": 500000,
+        "model": {
+          "kind": "constant",
+          "eps_r": 1.0,
+          "tan_delta": 0.0,
+          "sigma_s_per_m": 0.0
+        }
+      }
+    ],
+    "conductors": [
+      {
+        "name": "Metal1",
+        "role": "signal",
+        "z_bottom_nm": 1040,
+        "thickness_nm": 420,
+        "sigma_s_per_m": 21645020.0,
+        "roughness": {
+          "kind": "smooth"
+        },
+        "gds_drawing": [
+          {
+            "layer": 8,
+            "datatype": 0
+          }
+        ],
+        "gds_label": [
+          {
+            "layer": 8,
+            "datatype": 1
+          }
+        ]
+      },
+      {
+        "name": "Metal5",
+        "role": "signal",
+        "z_bottom_nm": 5090,
+        "thickness_nm": 490,
+        "sigma_s_per_m": 23191090.0,
+        "roughness": {
+          "kind": "smooth"
+        },
+        "gds_drawing": [
+          {
+            "layer": 67,
+            "datatype": 0
+          }
+        ],
+        "gds_label": [
+          {
+            "layer": 67,
+            "datatype": 1
+          }
+        ]
+      },
+      {
+        "name": "MIM",
+        "role": "mim_plate",
+        "z_bottom_nm": 5604,
+        "thickness_nm": 150,
+        "sigma_s_per_m": 6666667.0,
+        "roughness": {
+          "kind": "smooth"
+        },
+        "gds_drawing": [
+          {
+            "layer": 36,
+            "datatype": 0
+          }
+        ],
+        "gds_label": []
+      },
+      {
+        "name": "TopMetal1",
+        "role": "signal",
+        "z_bottom_nm": 6430,
+        "thickness_nm": 2000,
+        "sigma_s_per_m": 27777780.0,
+        "roughness": {
+          "kind": "smooth"
+        },
+        "gds_drawing": [
+          {
+            "layer": 126,
+            "datatype": 0
+          }
+        ],
+        "gds_label": [
+          {
+            "layer": 126,
+            "datatype": 1
+          }
+        ]
+      },
+      {
+        "name": "TopMetal2",
+        "role": "signal",
+        "z_bottom_nm": 11230,
+        "thickness_nm": 3000,
+        "sigma_s_per_m": 30303030.0,
+        "roughness": {
+          "kind": "smooth"
+        },
+        "gds_drawing": [
+          {
+            "layer": 134,
+            "datatype": 0
+          }
+        ],
+        "gds_label": [
+          {
+            "layer": 134,
+            "datatype": 1
+          }
+        ]
+      }
+    ],
+    "vias": [
+      {
+        "name": "Vmim",
+        "lower_layer": "MIM",
+        "upper_layer": "TopMetal1",
+        "z_bottom_nm": 5754,
+        "thickness_nm": 676,
+        "sigma_s_per_m": 1740000.0,
+        "resistance_ohm_per_cut": 2.2,
+        "gds_cut": [
+          {
+            "layer": 129,
+            "datatype": 0
+          }
+        ]
+      },
+      {
+        "name": "TopVia1",
+        "lower_layer": "Metal5",
+        "upper_layer": "TopMetal1",
+        "z_bottom_nm": 5580,
+        "thickness_nm": 850,
+        "sigma_s_per_m": 2190000.0,
+        "resistance_ohm_per_cut": 2.2,
+        "gds_cut": [
+          {
+            "layer": 125,
+            "datatype": 0
+          }
+        ]
+      },
+      {
+        "name": "TopVia2",
+        "lower_layer": "TopMetal1",
+        "upper_layer": "TopMetal2",
+        "z_bottom_nm": 8430,
+        "thickness_nm": 2800,
+        "sigma_s_per_m": 3140000.0,
+        "resistance_ohm_per_cut": 1.1,
+        "gds_cut": [
+          {
+            "layer": 133,
+            "datatype": 0
+          }
+        ]
+      }
+    ]
+  },
+  "conductors": [
+    {
+      "id": 1,
+      "net": "LOOP",
+      "layer": "TopMetal2",
+      "polygon": {
+        "outer": [
+          {
+            "x": 15952,
+            "y": -45133
+          },
+          {
+            "x": 45133,
+            "y": -15952
+          },
+          {
+            "x": 49376,
+            "y": -20195
+          },
+          {
+            "x": 20195,
+            "y": -49376
+          }
+        ],
+        "holes": []
+      }
+    },
+    {
+      "id": 2,
+      "net": "LOOP",
+      "layer": "TopMetal2",
+      "polygon": {
+        "outer": [
+          {
+            "x": 43194,
+            "y": -20634
+          },
+          {
+            "x": 43194,
+            "y": 20634
+          },
+          {
+            "x": 49194,
+            "y": 20634
+          },
+          {
+            "x": 49194,
+            "y": -20634
+          }
+        ],
+        "holes": []
+      }
+    },
+    {
+      "id": 3,
+      "net": "LOOP",
+      "layer": "TopMetal2",
+      "polygon": {
+        "outer": [
+          {
+            "x": 45133,
+            "y": 15952
+          },
+          {
+            "x": 15952,
+            "y": 45133
+          },
+          {
+            "x": 20195,
+            "y": 49376
+          },
+          {
+            "x": 49376,
+            "y": 20195
+          }
+        ],
+        "holes": []
+      }
+    },
+    {
+      "id": 4,
+      "net": "LOOP",
+      "layer": "TopMetal2",
+      "polygon": {
+        "outer": [
+          {
+            "x": 20634,
+            "y": 43194
+          },
+          {
+            "x": -20634,
+            "y": 43194
+          },
+          {
+            "x": -20634,
+            "y": 49194
+          },
+          {
+            "x": 20634,
+            "y": 49194
+          }
+        ],
+        "holes": []
+      }
+    },
+    {
+      "id": 5,
+      "net": "LOOP",
+      "layer": "TopMetal2",
+      "polygon": {
+        "outer": [
+          {
+            "x": -15952,
+            "y": 45133
+          },
+          {
+            "x": -45133,
+            "y": 15952
+          },
+          {
+            "x": -49376,
+            "y": 20195
+          },
+          {
+            "x": -20195,
+            "y": 49376
+          }
+        ],
+        "holes": []
+      }
+    },
+    {
+      "id": 6,
+      "net": "LOOP",
+      "layer": "TopMetal2",
+      "polygon": {
+        "outer": [
+          {
+            "x": -43194,
+            "y": 20634
+          },
+          {
+            "x": -43194,
+            "y": -20634
+          },
+          {
+            "x": -49194,
+            "y": -20634
+          },
+          {
+            "x": -49194,
+            "y": 20634
+          }
+        ],
+        "holes": []
+      }
+    },
+    {
+      "id": 7,
+      "net": "LOOP",
+      "layer": "TopMetal2",
+      "polygon": {
+        "outer": [
+          {
+            "x": -45133,
+            "y": -15952
+          },
+          {
+            "x": -15952,
+            "y": -45133
+          },
+          {
+            "x": -20195,
+            "y": -49376
+          },
+          {
+            "x": -49376,
+            "y": -20195
+          }
+        ],
+        "holes": []
+      }
+    },
+    {
+      "id": 8,
+      "net": "LOOP",
+      "layer": "TopMetal2",
+      "polygon": {
+        "outer": [
+          {
+            "x": -20634,
+            "y": -43194
+          },
+          {
+            "x": -4500,
+            "y": -43194
+          },
+          {
+            "x": -4500,
+            "y": -49194
+          },
+          {
+            "x": -20634,
+            "y": -49194
+          }
+        ],
+        "holes": []
+      }
+    },
+    {
+      "id": 9,
+      "net": "LOOP",
+      "layer": "TopMetal2",
+      "polygon": {
+        "outer": [
+          {
+            "x": 4500,
+            "y": -43194
+          },
+          {
+            "x": 20634,
+            "y": -43194
+          },
+          {
+            "x": 20634,
+            "y": -49194
+          },
+          {
+            "x": 4500,
+            "y": -49194
+          }
+        ],
+        "holes": []
+      }
+    }
+  ],
+  "vias": [],
+  "bondwires": [],
+  "ports": [
+    {
+      "index": 1,
+      "name": "P1",
+      "kind": "edge",
+      "z0_ohm": 50.0,
+      "positive": {
+        "layer": "TopMetal2",
+        "center_nm": {
+          "x": -6000,
+          "y": -46194
+        },
+        "width_nm": 6000,
+        "direction_deg": 0.0,
+        "net": "LOOP"
+      }
+    },
+    {
+      "index": 2,
+      "name": "P2",
+      "kind": "edge",
+      "z0_ohm": 50.0,
+      "positive": {
+        "layer": "TopMetal2",
+        "center_nm": {
+          "x": 6000,
+          "y": -46194
+        },
+        "width_nm": 6000,
+        "direction_deg": 180.0,
+        "net": "LOOP"
+      }
+    }
+  ]
+}

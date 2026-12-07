@@ -1,0 +1,7 @@
+/target
+/.work
+**/*.rs.bk
+*.profraw
+.DS_Store
+AGENTS.md
+HANDOFF.md

@@ -1,0 +1,23 @@
+[package]
+name = "rustemx-network"
+description = "Touchstone .sNp I/O, Z/Y/S/ABCD transforms, multi-port cascading, physical invariant verification, Vector Fitting, and RustLayout overlay export"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+faer.workspace = true
+num-complex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

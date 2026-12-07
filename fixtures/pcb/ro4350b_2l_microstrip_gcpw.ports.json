@@ -1,0 +1,27 @@
+{
+  "schema": "rustemx.ports.v1",
+  "ports": [
+    {
+      "name": "P1_GCPW",
+      "kind": "edge",
+      "z0_ohm": 50.0,
+      "positive": {
+        "mode": "kicad_pad",
+        "footprint": "J1",
+        "pad": "1",
+        "direction_deg": 180.0
+      }
+    },
+    {
+      "name": "P2_GCPW",
+      "kind": "edge",
+      "z0_ohm": 50.0,
+      "positive": {
+        "mode": "kicad_pad",
+        "footprint": "J2",
+        "pad": "1",
+        "direction_deg": 0.0
+      }
+    }
+  ]
+}

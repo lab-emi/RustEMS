@@ -1,0 +1,44 @@
+{
+  "schema": "rustemx.ports.v1",
+  "ports": [
+    {
+      "name": "P1_292MM",
+      "kind": "edge",
+      "z0_ohm": 50.0,
+      "positive": {
+        "mode": "kicad_pad",
+        "footprint": "J1",
+        "pad": "1",
+        "direction_deg": 180.0
+      }
+    },
+    {
+      "name": "P2_COB_BW",
+      "kind": "cob_bondwire",
+      "z0_ohm": 50.0,
+      "positive": {
+        "mode": "kicad_pad",
+        "footprint": "U1",
+        "pad": "1",
+        "direction_deg": 0.0
+      }
+    },
+    {
+      "name": "P3_C1_CAP",
+      "kind": "delta_gap",
+      "z0_ohm": 50.0,
+      "positive": {
+        "mode": "kicad_pad",
+        "footprint": "C1",
+        "pad": "1",
+        "direction_deg": 0.0
+      },
+      "negative": {
+        "mode": "kicad_pad",
+        "footprint": "C1",
+        "pad": "2",
+        "direction_deg": 180.0
+      }
+    }
+  ]
+}
