@@ -316,9 +316,15 @@ enum Commands {
         /// Number of frequency sweep points.
         #[arg(long, default_value_t = 5)]
         points: usize,
+        /// Optional target mesh edge/segment length in micrometers.
+        #[arg(long)]
+        max_edge_um: Option<f64>,
         /// Optional output JSON file path for gradient tensor.
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Optional output Touchstone `.sNp` file path from the forward solve.
+        #[arg(long)]
+        out_touchstone: Option<PathBuf>,
         /// Cross-check every adjoint gradient against an independent central finite-difference oracle.
         #[arg(long)]
         verify_fd: bool,
@@ -1217,7 +1223,9 @@ fn main() -> ExitCode {
             f_start_ghz,
             f_stop_ghz,
             points,
+            max_edge_um,
             out,
+            out_touchstone,
             verify_fd,
             fd_tol,
         } => {
@@ -1271,7 +1279,7 @@ fn main() -> ExitCode {
                 }
             };
 
-            let cfg = SolveConfig {
+            let mut cfg = SolveConfig {
                 tier: tier.into(),
                 sweep: FrequencySweep {
                     f_start_hz: f_start_ghz * 1.0e9,
@@ -1281,6 +1289,9 @@ fn main() -> ExitCode {
                 },
                 ..SolveConfig::default()
             };
+            if let Some(edge_um) = max_edge_um {
+                cfg.mesh.max_edge_m = edge_um * 1.0e-6;
+            }
 
             let adj_out = match solve_with_adjoint(&scene, &cfg, &spec.parameters, device_choice) {
                 Ok(o) => o,
@@ -1323,6 +1334,20 @@ fn main() -> ExitCode {
                 SolverTier::Peec => "peec",
                 SolverTier::FullWave | SolverTier::Auto => "full_wave",
             };
+            if let Some(ts_path) = &out_touchstone
+                && let Err(e) =
+                    write_touchstone_file(ts_path, &adj_out.network, TouchstoneFormat::Ri, false)
+            {
+                return fail_with(
+                    cli.format,
+                    "adjoint",
+                    device_choice,
+                    cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3),
+                    "EMX_TOUCHSTONE_WRITE",
+                    &e.to_string(),
+                    ExitCode::from(2),
+                );
+            }
             let out_path = if let Some(p) = &out {
                 let s = serde_json::to_string_pretty(&adj_out.gradients).unwrap_or_default();
                 if let Err(e) = fs::write(p, s) {

@@ -44,7 +44,7 @@ use crate::mpie::{
 use crate::peec::{
     PeecBranch, PeecModel, PeecNode, branch_internal_impedance, branch_mutual_inductance_free,
     branch_self_inductance_ext, branch_substrate_delta_inductance, build_peec_model,
-    panel_mutual_potential, panel_self_potential,
+    compute_vertical_port_inductance, panel_mutual_potential, panel_self_potential,
 };
 
 /// Axis along which a conductor shape's width is perturbed.
@@ -762,6 +762,7 @@ fn solve_forward_state(
     };
 
     // Extract Z_port and nodal charge-current vectors q_p = e_p - A * I_b[p]
+    let l_port_z = compute_vertical_port_inductance(&model.ports, &model.nodes);
     let mut z_port = CMat::zeros(np);
     for p in 0..np {
         for q in p..np {
@@ -776,7 +777,7 @@ fn solve_forward_state(
             for b in 0..nb {
                 t2 += rhs_cols[q][b] * solutions[p][b];
             }
-            let z_qp = inv_jw * t1 - t2;
+            let z_qp = inv_jw * t1 - t2 + j * omega * l_port_z[q * np + p];
             z_port.set(q, p, z_qp);
             z_port.set(p, q, z_qp);
         }
@@ -1363,6 +1364,22 @@ fn eval_dz_port_dp(
                     let dz_ik = jw * (mp_tot - mm_tot) * inv_2h;
                     if dz_ik.norm() > 0.0 {
                         accumulate_sym_zb(&mut dz_port, &st.i_b, i, k, dz_ik);
+                    }
+                }
+            }
+
+            // Exact derivative of vertical lumped-port sheet partial inductance `j*w * dL_port_z/dp`.
+            let lp_vp = compute_vertical_port_inductance(&model.ports, &gp.nodes_plus);
+            let lm_vp = compute_vertical_port_inductance(&model.ports, &gp.nodes_minus);
+            for p in 0..np {
+                for q in p..np {
+                    let dl = (lp_vp[q * np + p] - lm_vp[q * np + p]) * inv_2h;
+                    if dl.abs() > 0.0 {
+                        let cur = dz_port.get(q, p) + jw * dl;
+                        dz_port.set(q, p, cur);
+                        if q != p {
+                            dz_port.set(p, q, cur);
+                        }
                     }
                 }
             }

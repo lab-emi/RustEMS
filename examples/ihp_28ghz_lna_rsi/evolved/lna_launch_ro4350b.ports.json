@@ -1,0 +1,33 @@
+{
+  "schema": "rustemx.ports.v1",
+  "ports": [
+    {
+      "name": "P1_292MM",
+      "kind": "edge",
+      "z0_ohm": 50.0,
+      "positive": {
+        "mode": "coordinate",
+        "layer": "F.Cu",
+        "x_mm": 10.0,
+        "y_mm": 10.0,
+        "width_mm": 0.64,
+        "direction_deg": 180.0,
+        "net": "RF_LAUNCH"
+      }
+    },
+    {
+      "name": "P2_BW_LAUNCH",
+      "kind": "edge",
+      "z0_ohm": 50.0,
+      "positive": {
+        "mode": "coordinate",
+        "layer": "F.Cu",
+        "x_mm": 12.0,
+        "y_mm": 10.0,
+        "width_mm": 0.64,
+        "direction_deg": 0.0,
+        "net": "RF_LAUNCH"
+      }
+    }
+  ]
+}

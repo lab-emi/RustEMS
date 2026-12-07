@@ -356,6 +356,11 @@ pub fn import_kicad_pcb_str(
         &stackup,
     )?;
 
+    // 5. Drop redundant via/footprint pads that are 100% geometrically enclosed inside a larger
+    // same-layer, same-net conductor (trace or ground zone) so surface meshing never double-counts
+    // coplanar copper sheets.
+    dedup_enclosed_pads(&mut conductors);
+
     let mut scene = Scene {
         schema: SCENE_SCHEMA.into(),
         name: board_name.to_owned(),
@@ -368,6 +373,120 @@ pub fn import_kicad_pcb_str(
     };
     scene.normalize_and_validate(limits)?;
     Ok(scene)
+}
+
+fn point_in_ring_inclusive(pt: Point2Nm, ring: &[Point2Nm]) -> bool {
+    if ring.len() < 3 {
+        return false;
+    }
+    let px = pt.x as f64;
+    let py = pt.y as f64;
+    let mut inside = false;
+    let n = ring.len();
+    for i in 0..n {
+        let a = ring[i];
+        let b = ring[(i + 1) % n];
+        let ax = a.x as f64;
+        let ay = a.y as f64;
+        let bx = b.x as f64;
+        let by = b.y as f64;
+        // On-segment check (within 10 nm grid tolerance)
+        let dx = bx - ax;
+        let dy = by - ay;
+        let len2 = dx * dx + dy * dy;
+        if len2 > 0.0 {
+            let t = ((px - ax) * dx + (py - ay) * dy) / len2;
+            if (-1e-6..=1.0 + 1e-6).contains(&t) {
+                let cx = ax + t.clamp(0.0, 1.0) * dx;
+                let cy = ay + t.clamp(0.0, 1.0) * dy;
+                if (px - cx).hypot(py - cy) <= 10.0 {
+                    return true;
+                }
+            }
+        }
+        let cond = (ay > py) != (by > py);
+        if cond {
+            let x_int = ax + (py - ay) * (bx - ax) / (by - ay);
+            if px < x_int {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
+fn ring_area_abs(ring: &[Point2Nm]) -> f64 {
+    let n = ring.len();
+    if n < 3 {
+        return 0.0;
+    }
+    let mut s = 0.0_f64;
+    for i in 0..n {
+        let a = ring[i];
+        let b = ring[(i + 1) % n];
+        s += (a.x as f64) * (b.y as f64) - (b.x as f64) * (a.y as f64);
+    }
+    0.5 * s.abs()
+}
+
+fn dedup_enclosed_pads(conductors: &mut Vec<ConductorShape>) {
+    let n = conductors.len();
+    let bboxes: Vec<Option<rustemx_geom::BBox2Nm>> =
+        conductors.iter().map(|c| c.polygon.bbox()).collect();
+    let areas: Vec<f64> = conductors
+        .iter()
+        .map(|c| ring_area_abs(&c.polygon.outer))
+        .collect();
+    let mut keep = vec![true; n];
+    for i in 0..n {
+        let is_pad = conductors[i]
+            .param_tag
+            .as_deref()
+            .is_some_and(|t| t == "kicad_via_pad" || t.starts_with("pad:"));
+        if !is_pad || !conductors[i].polygon.holes.is_empty() {
+            continue;
+        }
+        let Some(bi) = bboxes[i] else { continue };
+        let area_i = areas[i];
+        for j in 0..n {
+            if i == j || !keep[j] {
+                continue;
+            }
+            if conductors[i].layer != conductors[j].layer || conductors[i].net != conductors[j].net
+            {
+                continue;
+            }
+            if !conductors[j].polygon.holes.is_empty() {
+                continue;
+            }
+            let Some(bj) = bboxes[j] else { continue };
+            if bi.min_x < bj.min_x - 10
+                || bi.max_x > bj.max_x + 10
+                || bi.min_y < bj.min_y - 10
+                || bi.max_y > bj.max_y + 10
+            {
+                continue;
+            }
+            if areas[j] <= area_i {
+                continue;
+            }
+            if conductors[i]
+                .polygon
+                .outer
+                .iter()
+                .all(|&pt| point_in_ring_inclusive(pt, &conductors[j].polygon.outer))
+            {
+                keep[i] = false;
+                break;
+            }
+        }
+    }
+    let mut idx = 0usize;
+    conductors.retain(|_| {
+        let k = keep[idx];
+        idx += 1;
+        k
+    });
 }
 
 fn ensure_known_layer(known: &BTreeSet<String>, layer: &str, kind: &str) -> Result<()> {

@@ -31,7 +31,8 @@ use crate::error::Result;
 use crate::layered_green::{RadialGreenTable, StratifiedMedium};
 use crate::peec::{
     PeecBranch, PeecModel, PeecNode, branch_internal_impedance, branch_mutual_inductance_free,
-    build_peec_model, panel_mutual_potential, panel_self_potential,
+    build_peec_model, compute_vertical_port_inductance, panel_mutual_potential,
+    panel_self_potential,
 };
 use crate::pfft::solve_pfft_gmres;
 
@@ -275,6 +276,7 @@ pub fn solve_mpie_single_freq(
     };
 
     // 7. Extract exact symmetric open-circuit impedance matrix Z_port -> S_port.
+    let l_port_z = compute_vertical_port_inductance(&model.ports, &model.nodes);
     let mut z_port = CMat::zeros(np);
     for p in 0..np {
         for q in p..np {
@@ -289,7 +291,7 @@ pub fn solve_mpie_single_freq(
             for b in 0..nb {
                 term2 += rhs_cols[q][b] * solutions[p][b];
             }
-            let z_qp = inv_jw * term1 - term2;
+            let z_qp = inv_jw * term1 - term2 + j * omega * l_port_z[q * np + p];
             z_port.set(q, p, z_qp);
             z_port.set(p, q, z_qp);
         }

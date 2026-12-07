@@ -131,8 +131,19 @@ def build_gmsh_and_palace(
             c for c in scene["conductors"]
             if next((cl["z_bottom_nm"] for cl in stack["conductors"] if cl["name"] == c["layer"]), 0) >= 0
         ]
+        # Count how many non-bottom conductors intersect each port plane (x_min and x_max):
+        # WavePort is exact whenever each port plane crosses exactly ONE single microstrip/pad conductor!
+        touch_xmin = sum(
+            1 for c in non_bot_conds
+            if min(pt["x"] * nm_to_u for pt in c["polygon"]["outer"]) <= x_min + 1.0e-3 * span
+        )
+        touch_xmax = sum(
+            1 for c in non_bot_conds
+            if max(pt["x"] * nm_to_u for pt in c["polygon"]["outer"]) >= x_max - 1.0e-3 * span
+        )
         if (
-            len(non_bot_conds) == 1
+            touch_xmin == 1
+            and touch_xmax == 1
             and abs(x1 - x_min) <= 1.0e-4 * span
             and abs(x2 - x_max) <= 1.0e-4 * span
             and c1 < -0.9
@@ -399,6 +410,80 @@ def build_gmsh_and_palace(
             geo.append(f"Plane Surface({surf_id}) = {{{loop_id}}};")
             via_surfs.append(surf_id)
 
+    # 3b. Create 3D JEDEC bondwire arch surfaces (square-prism equivalent-perimeter wire segments,
+    # matching the exact cubic Bezier polyline in rustemx-geom::BondwireArch::sample_polyline_m!).
+    bw_surfs: list[int] = []
+    bw_boxes: list[tuple[float, float, float, float, float, float]] = []
+    for bw in scene.get("bondwires", []):
+        p0 = [bw["start_nm"]["x"] * nm_to_u, bw["start_nm"]["y"] * nm_to_u, bw["start_nm"]["z"] * nm_to_u]
+        p3 = [bw["end_nm"]["x"] * nm_to_u, bw["end_nm"]["y"] * nm_to_u, bw["end_nm"]["z"] * nm_to_u]
+        h_u = bw["loop_height_nm"] * nm_to_u
+        r_u = max(bw["radius_nm"] * nm_to_u, lc_fine * 0.25)
+        segs = max(int(bw.get("segments", 4)), 3)
+        z_peak = max(p0[2], p3[2]) + h_u
+        p1 = [p0[0] + 0.15 * (p3[0] - p0[0]), p0[1] + 0.15 * (p3[1] - p0[1]), z_peak + 0.15 * h_u]
+        p2 = [p0[0] + 0.65 * (p3[0] - p0[0]), p0[1] + 0.65 * (p3[1] - p0[1]), z_peak]
+        poly3: list[tuple[float, float, float]] = []
+        for si in range(segs + 1):
+            t = si / segs
+            u = 1.0 - t
+            b0, b1, b2, b3 = u**3, 3*u*u*t, 3*u*t*t, t**3
+            poly3.append((
+                b0 * p0[0] + b1 * p1[0] + b2 * p2[0] + b3 * p3[0],
+                b0 * p0[1] + b1 * p1[1] + b2 * p2[1] + b3 * p3[1],
+                b0 * p0[2] + b1 * p1[2] + b2 * p2[2] + b3 * p3[2],
+            ))
+        # Equivalent-perimeter ribbon/prism strip (side = pi*r/2 -> half-width hs = pi*r/4)
+        hs = 0.25 * math.pi * r_u
+        for si in range(segs):
+            a = poly3[si]
+            b = poly3[si + 1]
+            dx, dy, dz = b[0] - a[0], b[1] - a[1], b[2] - a[2]
+            seg_l = math.sqrt(dx * dx + dy * dy + dz * dz)
+            if seg_l < 1e-9:
+                continue
+            tx, ty, tz = dx / seg_l, dy / seg_l, dz / seg_l
+            # Lateral vector u_lat perpendicular to wire tangent in XY, plus normal v_n = t x u_lat
+            lat_n = math.hypot(tx, ty)
+            if lat_n > 1e-6:
+                ux, uy, uz = -ty / lat_n, tx / lat_n, 0.0
+            else:
+                ux, uy, uz = 1.0, 0.0, 0.0
+            vx = ty * uz - tz * uy
+            vy = tz * ux - tx * uz
+            vz = tx * uy - ty * ux
+            # 4 corners at ends a and b (with tiny overlap 0.5*hs along tangent so joints stitch cleanly)
+            o = 0.35 * hs if si > 0 else 0.0
+            e = 0.35 * hs if si < segs - 1 else 0.0
+            aa = (a[0] - o * tx, a[1] - o * ty, a[2] - o * tz)
+            bb = (b[0] + e * tx, b[1] + e * ty, b[2] + e * tz)
+            offs = [(-hs, -hs), (hs, -hs), (hs, hs), (-hs, hs)]
+            ring_a = [(aa[0] + su * ux + sv * vx, aa[1] + su * uy + sv * vy, aa[2] + su * uz + sv * vz) for su, sv in offs]
+            ring_b = [(bb[0] + su * ux + sv * vx, bb[1] + su * uy + sv * vy, bb[2] + su * uz + sv * vz) for su, sv in offs]
+            for fk in range(4):
+                fk2 = (fk + 1) % 4
+                pts3 = [ring_a[fk], ring_a[fk2], ring_b[fk2], ring_b[fk]]
+                pids = []
+                for x, y, z in pts3:
+                    pt_id += 1
+                    geo.append(f"Point({pt_id}) = {{{x:.6g}, {y:.6g}, {z:.6g}, {lc_fine:.6g}}};")
+                    pids.append(pt_id)
+                lids = []
+                for m in range(4):
+                    line_id += 1
+                    geo.append(f"Line({line_id}) = {{{pids[m]}, {pids[(m + 1) % 4]}}};")
+                    lids.append(line_id)
+                loop_id += 1
+                geo.append(f"Curve Loop({loop_id}) = {{{', '.join(map(str, lids))}}};")
+                surf_id += 1
+                geo.append(f"Plane Surface({surf_id}) = {{{loop_id}}};")
+                bw_surfs.append(surf_id)
+                bw_boxes.append((
+                    min(p[0] for p in pts3), max(p[0] for p in pts3),
+                    min(p[1] for p in pts3), max(p[1] for p in pts3),
+                    min(p[2] for p in pts3), max(p[2] for p in pts3),
+                ))
+
     # 4. Create LumpedPort vertical (or delta-gap) sheets (skipped when using WavePorts on s_xmin/s_xmax!)
     port_surfs: list[tuple[int, int, str, float, tuple[float, float, float, float, float, float]]] = []
     for port in ([] if use_waveports else scene["ports"]):
@@ -541,7 +626,7 @@ def build_gmsh_and_palace(
                 ))
         layer_query_boxes[lname] = qboxes
 
-    all_surf_refs = merged_cond_surfs + [str(s) for s in via_surfs] + [str(p[1]) for p in port_surfs]
+    all_surf_refs = merged_cond_surfs + [str(s) for s in via_surfs] + [str(s) for s in bw_surfs] + [str(p[1]) for p in port_surfs]
     geo.append(
         f"BooleanFragments{{ Volume{{{', '.join(map(str, vol_ids))}}}; Delete; }}"
         f"{{ Surface{{{', '.join(all_surf_refs)}}}; Delete; }}"
@@ -702,6 +787,23 @@ def build_gmsh_and_palace(
         geo.append("If (#s_vias[] > 0)")
         geo.append(f"  Physical Surface({via_attr}) = {{s_vias[]}};")
         geo.append("EndIf")
+        assigned_surf_lists.append("s_vias[]")
+
+    bw_attr = 401
+    if bw_surfs:
+        geo.append("s_bw[] = {};")
+        for bi, (x0_, x1_, y0_, y1_, z0_, z1_) in enumerate(bw_boxes):
+            geo.append(
+                f"s_bw_{bi}[] = Surface In BoundingBox {{"
+                f"{x0_ - eps_tol:.6g}, {y0_ - eps_tol:.6g}, {z0_ - eps_tol:.6g}, "
+                f"{x1_ + eps_tol:.6g}, {y1_ + eps_tol:.6g}, {z1_ + eps_tol:.6g}}};"
+            )
+            geo.append(f"s_bw[] += {{s_bw_{bi}[]}};")
+        for prev_name in assigned_surf_lists:
+            geo.append(f"s_bw[] -= {{{prev_name}}};")
+        geo.append("If (#s_bw[] > 0)")
+        geo.append(f"  Physical Surface({bw_attr}) = {{s_bw[]}};")
+        geo.append("EndIf")
 
     geo_path = work_dir / "scene.geo"
     msh_path = work_dir / "scene.msh"
@@ -780,6 +882,15 @@ def build_gmsh_and_palace(
             "Attributes": [via_attr],
             "Conductivity": via_sigma,
             "Thickness": via_t_u,
+        })
+    if bw_attr in present_surfs:
+        bws_cfg = scene.get("bondwires", [])
+        bw_sigma = float(bws_cfg[0].get("sigma_s_per_m", 4.1e7)) if bws_cfg else 4.1e7
+        bw_t_u = (2.0 * float(bws_cfg[0]["radius_nm"]) * nm_to_u) if bws_cfg else (25.0 * nm_to_u * 1000.0)
+        conductivities.append({
+            "Attributes": [bw_attr],
+            "Conductivity": bw_sigma,
+            "Thickness": bw_t_u,
         })
     if pec_attrs:
         boundaries["PEC"] = {"Attributes": pec_attrs}

@@ -149,6 +149,12 @@ pub struct PeecBranch {
 pub struct PeecPort {
     pub index: usize,
     pub z0_ohm: f64,
+    pub width_m: f64,
+    pub direction_deg: f64,
+    /// `true` when the scene explicitly defines a two-terminal vertical lumped port (`negative`
+    /// terminal on a distinct layer elevation), whose vertical current sheet carries physical
+    /// vertical self & mutual partial inductance `L_port_z`.
+    pub is_explicit_lumped: bool,
     pub pos_nodes: Vec<(usize, f64)>,
     pub neg_nodes: Vec<(usize, f64)>,
 }
@@ -289,6 +295,22 @@ pub fn build_peec_model(scene: &Scene, cfg: &SolveConfig) -> Result<PeecModel> {
         let t_m = (cond.thickness_nm as f64) * NM_TO_M;
 
         if shape.polygon.outer.len() == 4 && shape.polygon.holes.is_empty() {
+            // Collect exact port coordinates lying inside this shape on this layer so return bars
+            // (e.g., Metal1 GSG ground bars beneath IC ports) always place a mesh node exactly at
+            // each port center regardless of mesh size.
+            let mut port_anchors_m: Vec<[f64; 2]> = Vec::new();
+            for p in &scene.ports {
+                if p.positive.layer == shape.layer
+                    && shape.polygon.contains_point(p.positive.center_nm)
+                {
+                    port_anchors_m.push(p.positive.center_nm.to_meters());
+                }
+                if let Some(neg) = &p.negative {
+                    if neg.layer == shape.layer && shape.polygon.contains_point(neg.center_nm) {
+                        port_anchors_m.push(neg.center_nm.to_meters());
+                    }
+                }
+            }
             discretize_oriented_quad(
                 shape_idx,
                 li,
@@ -300,6 +322,7 @@ pub fn build_peec_model(scene: &Scene, cfg: &SolveConfig) -> Result<PeecModel> {
                 auto_seg,
                 min_port_w,
                 cfg.mesh.min_width_cells,
+                &port_anchors_m,
                 &mut nodes,
                 &mut branches,
             );
@@ -613,20 +636,44 @@ pub fn build_peec_model(scene: &Scene, cfg: &SolveConfig) -> Result<PeecModel> {
         ports.push(PeecPort {
             index: port.index,
             z0_ohm: port.z0_ohm,
+            width_m: ((port.positive.width_nm as f64) * NM_TO_M).max(1.0e-7),
+            direction_deg: port.positive.direction_deg,
+            is_explicit_lumped: port.negative.is_some(),
             pos_nodes,
             neg_nodes,
         });
     }
+
+    // Identify shared negative-terminal return shapes (e.g., a single Metal1 ground bar carrying
+    // physical return current between P1 and P2). Never turn branches on a shared return bar into
+    // zero-impedance port ties, which would artificially short-circuit its return inductance/R!
+    let mut neg_shape_ports: BTreeMap<usize, std::collections::BTreeSet<usize>> = BTreeMap::new();
+    for (pi, port) in ports.iter().enumerate() {
+        for &(nid, _) in &port.neg_nodes {
+            if let Some(si) = nodes[nid].shape_idx {
+                neg_shape_ports.entry(si).or_default().insert(pi);
+            }
+        }
+    }
+    let shared_neg_shapes: std::collections::BTreeSet<usize> = neg_shape_ports
+        .into_iter()
+        .filter(|(_, pset)| pset.len() >= 2)
+        .map(|(si, _)| si)
+        .collect();
 
     // Mark transverse branches whose both endpoints belong to the same port terminal as
     // equipotential port-edge ties so RF current enters parallel edge-graded strips naturally
     // in the true Maxwell eigenmode with zero spurious transverse spreading inductance!
     for b in &mut branches {
         let Some(ne) = b.n_end else { continue };
+        let is_shared_return = b
+            .shape_idx
+            .is_some_and(|si| shared_neg_shapes.contains(&si));
         for port in &ports {
             let in_pos = port.pos_nodes.iter().any(|&(n, _)| n == b.n_start)
                 && port.pos_nodes.iter().any(|&(n, _)| n == ne);
-            let in_neg = port.neg_nodes.iter().any(|&(n, _)| n == b.n_start)
+            let in_neg = !is_shared_return
+                && port.neg_nodes.iter().any(|&(n, _)| n == b.n_start)
                 && port.neg_nodes.iter().any(|&(n, _)| n == ne);
             if in_pos || in_neg {
                 b.is_port_tie = true;
@@ -963,7 +1010,8 @@ fn solve_peec_single_freq(
     };
 
     // 7. Extract exact symmetric open-circuit impedance matrix:
-    //    Z_port[q, p] = (1/(j*w)) e_q^T P e_p - rhs_q^T * I_{b,p}
+    //    Z_port[q, p] = (1/(j*w)) e_q^T P e_p - rhs_q^T * I_{b,p} + j*w * L_port_z[q, p]
+    let l_port_z = compute_vertical_port_inductance(&model.ports, &model.nodes);
     let mut z_port = CMat::zeros(np);
     for p in 0..np {
         for q in p..np {
@@ -978,7 +1026,7 @@ fn solve_peec_single_freq(
             for b in 0..nb {
                 term2 += rhs_cols[q][b] * solutions[p][b];
             }
-            let z_qp = inv_jw * term1 - term2;
+            let z_qp = inv_jw * term1 - term2 + j * omega * l_port_z[q * np + p];
             z_port.set(q, p, z_qp);
             z_port.set(p, q, z_qp);
         }
@@ -997,6 +1045,7 @@ fn solve_peec_single_freq(
 // Geometry Discretization & Galvanic Overlap Stitching
 // ============================================================================
 
+#[allow(clippy::too_many_arguments)]
 fn discretize_oriented_quad(
     shape_idx: usize,
     layer_idx: usize,
@@ -1008,6 +1057,7 @@ fn discretize_oriented_quad(
     seg_target: f64,
     min_port_w: f64,
     min_width_cells: usize,
+    port_anchors_m: &[[f64; 2]],
     nodes: &mut Vec<PeecNode>,
     branches: &mut Vec<PeecBranch>,
 ) {
@@ -1092,7 +1142,7 @@ fn discretize_oriented_quad(
             0.17 * len_v,
             0.08 * len_v,
         ]
-    } else if len_v >= 1.8 * t_m && min_width_cells >= 2 {
+    } else if len_v >= 1.2 * t_m && min_width_cells >= 2 {
         // Edge-graded 3-strip transverse discretization [20%, 60%, 20%] captures lateral
         // high-frequency skin crowding and adjacent-turn proximity losses cleanly!
         vec![0.20 * len_v, 0.60 * len_v, 0.20 * len_v]
@@ -1102,26 +1152,64 @@ fn discretize_oriented_quad(
     let nv = strip_widths.len();
     let is_thin_sheet = nv > 1 && t_m < 0.15 * len_v;
 
-    // Place (nu + 1) nodes along length u at exact endpoints 0..len_u so total path length is exact!
-    let du = len_u / (nu as f64);
+    // Build longitudinal stations along u in [0, len_u]. When interior port terminals project
+    // onto this shape (e.g. Metal1 return bars under IC ports), pin exact stations at those port
+    // centers so port return path length is completely invariant to mesh sizing; otherwise use an
+    // exact uniform nu-step grid!
+    let mut interior_anchors: Vec<f64> = Vec::new();
+    for &pa in port_anchors_m {
+        let proj_u = (pa[0] - origin[0]) * u2[0] + (pa[1] - origin[1]) * u2[1];
+        if proj_u > 0.02 * len_u && proj_u < 0.98 * len_u {
+            interior_anchors.push(proj_u);
+        }
+    }
+    interior_anchors.sort_by(f64::total_cmp);
+    interior_anchors.dedup_by(|a, b| (*a - *b).abs() <= 1.0e-4 * len_u);
+
+    let u_stations: Vec<f64> = if interior_anchors.is_empty() {
+        let du = len_u / (nu as f64);
+        (0..=nu).map(|iu| (iu as f64) * du).collect()
+    } else {
+        let mut knots = Vec::with_capacity(interior_anchors.len() + 2);
+        knots.push(0.0_f64);
+        knots.extend_from_slice(&interior_anchors);
+        knots.push(len_u);
+        let mut pts = vec![0.0_f64];
+        for win in knots.windows(2) {
+            let a = win[0];
+            let b = win[1];
+            let span_seg = b - a;
+            let k = ((span_seg / seg_target).ceil() as usize).clamp(1, 16);
+            for s in 1..=k {
+                pts.push(a + span_seg * (s as f64) / (k as f64));
+            }
+        }
+        pts
+    };
+    let nu_eff = u_stations.len() - 1;
+
     let mut strip_centers = Vec::with_capacity(nv);
     let mut acc_v = 0.0_f64;
     for &sw in &strip_widths {
         strip_centers.push(acc_v + 0.5 * sw);
         acc_v += sw;
     }
-    let mut grid = vec![vec![0usize; nv]; nu + 1];
+    let mut grid = vec![vec![0usize; nv]; nu_eff + 1];
 
-    for iu in 0..=nu {
-        let u_pos = (iu as f64) * du;
-        let cell_du = if iu == 0 || iu == nu { 0.5 * du } else { du };
-        let u_panel = if iu == 0 {
-            0.25 * du
-        } else if iu == nu {
-            len_u - 0.25 * du
+    for iu in 0..=nu_eff {
+        let u_pos = u_stations[iu];
+        let u_lo = if iu == 0 {
+            0.0
         } else {
-            u_pos
+            0.5 * (u_stations[iu - 1] + u_pos)
         };
+        let u_hi = if iu == nu_eff {
+            len_u
+        } else {
+            0.5 * (u_pos + u_stations[iu + 1])
+        };
+        let cell_du = (u_hi - u_lo).max(1.0e-12);
+        let u_panel = 0.5 * (u_lo + u_hi);
         for iv in 0..nv {
             let v_pos = strip_centers[iv];
             let dv = strip_widths[iv];
@@ -1156,7 +1244,7 @@ fn discretize_oriented_quad(
     }
 
     // Longitudinal branches along u_hat.
-    for iu in 0..nu {
+    for iu in 0..nu_eff {
         for iv in 0..nv {
             let n0 = grid[iu][iv];
             let n1 = grid[iu + 1][iv];
@@ -1190,8 +1278,18 @@ fn discretize_oriented_quad(
     // Transverse branches along v_hat tying parallel strips together cleanly at every longitudinal
     // station so ports, vias, and corners spread across the full conductor width without artificial bottlenecks.
     if nv > 1 {
-        for iu in 0..=nu {
-            let eff_w = if iu == 0 || iu == nu { 0.5 * du } else { du };
+        for iu in 0..=nu_eff {
+            let u_lo = if iu == 0 {
+                0.0
+            } else {
+                0.5 * (u_stations[iu - 1] + u_stations[iu])
+            };
+            let u_hi = if iu == nu_eff {
+                len_u
+            } else {
+                0.5 * (u_stations[iu] + u_stations[iu + 1])
+            };
+            let eff_w = (u_hi - u_lo).max(1.0e-12);
             for iv in 0..(nv - 1) {
                 let n0 = grid[iu][iv];
                 let n1 = grid[iu][iv + 1];
@@ -1435,7 +1533,7 @@ fn stitch_same_layer_overlaps(
                 (nodes[j].pos[1] / NM_TO_M).round() as i64,
             );
             let inside = scene.conductors[sj].polygon.contains_point(pi_nm)
-                || scene.conductors[si].polygon.contains_point(pj_nm);
+                && scene.conductors[si].polygon.contains_point(pj_nm);
             if inside && d <= 0.72 * cell_scale {
                 union(&mut parent, i, j);
             }
@@ -1742,6 +1840,98 @@ fn attach_port_terminal(
 // ============================================================================
 // Exact Electromagnetic Kernel Formulas (Inductance, Internal Impedance, Potential)
 // ============================================================================
+
+/// Exact symmetric vertical lumped-port sheet partial inductance matrix `L_port_z` (H, `np x np`).
+///
+/// For any explicit two-terminal vertical lumped port connecting `neg_nodes` (`z_neg`) to
+/// `pos_nodes` (`z_pos`) with `|z_pos - z_neg| > 1 nm`, the vertical port feed carries uniform
+/// current `J_z` orthogonal to planar `J_xy` conductors, contributing strictly symmetric,
+/// positive-semidefinite vertical self and port-to-port mutual inductance `j * omega * L_port_z`.
+/// De-embedded WavePorts (`is_explicit_lumped == false`) and coplanar delta-gap ports (`dz == 0`)
+/// contribute identically zero.
+#[must_use]
+pub fn compute_vertical_port_inductance(ports: &[PeecPort], nodes: &[PeecNode]) -> Vec<f64> {
+    let np = ports.len();
+    let mut l_mat = vec![0.0_f64; np * np];
+    let mut sheets: Vec<Option<PeecBranch>> = Vec::with_capacity(np);
+    for port in ports {
+        if !port.is_explicit_lumped || port.pos_nodes.is_empty() || port.neg_nodes.is_empty() {
+            sheets.push(None);
+            continue;
+        }
+        let mut p_pos = [0.0_f64; 3];
+        let mut w_pos = 0.0_f64;
+        for &(nid, w) in &port.pos_nodes {
+            let p = nodes[nid].pos;
+            p_pos[0] += p[0] * w;
+            p_pos[1] += p[1] * w;
+            p_pos[2] += p[2] * w;
+            w_pos += w;
+        }
+        let mut p_neg = [0.0_f64; 3];
+        let mut w_neg = 0.0_f64;
+        for &(nid, w) in &port.neg_nodes {
+            let p = nodes[nid].pos;
+            p_neg[0] += p[0] * w;
+            p_neg[1] += p[1] * w;
+            p_neg[2] += p[2] * w;
+            w_neg += w;
+        }
+        if w_pos <= 0.0 || w_neg <= 0.0 {
+            sheets.push(None);
+            continue;
+        }
+        for c in 0..3 {
+            p_pos[c] /= w_pos;
+            p_neg[c] /= w_neg;
+        }
+        let dz = p_pos[2] - p_neg[2];
+        if dz.abs() <= 1.0e-9 {
+            sheets.push(None);
+            continue;
+        }
+        let p_start = [p_pos[0], p_pos[1], p_neg[2]];
+        let p_end = [p_pos[0], p_pos[1], p_pos[2]];
+        let ang = port.direction_deg.to_radians();
+        let perp = [-ang.sin(), ang.cos(), 0.0];
+        sheets.push(Some(PeecBranch {
+            n_start: 0,
+            n_end: None,
+            p_start,
+            p_end,
+            mid: midpoint(p_start, p_end),
+            dir: [0.0, 0.0, if dz >= 0.0 { 1.0 } else { -1.0 }],
+            perp,
+            length: dz.abs(),
+            width: port.width_m.max(1.0e-7),
+            thickness: 0.0,
+            is_thin_sheet: true,
+            is_port_tie: false,
+            sigma: 0.0,
+            roughness: RoughnessModel::Smooth,
+            layer_idx: None,
+            shape_idx: None,
+            via_id: None,
+            bondwire_id: None,
+            kind: BranchKind::PlanarBar,
+        }));
+    }
+
+    for p in 0..np {
+        let Some(ref sp) = sheets[p] else {
+            continue;
+        };
+        l_mat[p * np + p] = branch_self_inductance_ext(sp);
+        for q in (p + 1)..np {
+            if let Some(ref sq) = sheets[q] {
+                let m = branch_mutual_inductance_free(sp, sq);
+                l_mat[p * np + q] = m;
+                l_mat[q * np + p] = m;
+            }
+        }
+    }
+    l_mat
+}
 
 /// Exact external self partial inductance of a PEEC branch (H).
 ///

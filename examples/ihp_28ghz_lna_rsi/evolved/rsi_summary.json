@@ -1,0 +1,109 @@
+{
+  "schema": "rustemx.rsi_summary.v1",
+  "total_iterations": 106,
+  "rsi_wall_s": 100.035,
+  "ms_per_iter": 943.73,
+  "chained_adjoint_verification": {
+    "max_rel_err": 2.412499451295331e-07,
+    "per_s_rel_err": {
+      "S11": 1.9697320211243817e-08,
+      "S12": 5.8403789401189145e-09,
+      "S21": 3.1586924081981307e-09,
+      "S22": 2.412499451295331e-07
+    },
+    "passed": true
+  },
+  "baseline": {
+    "params": {
+      "nx": 4,
+      "turns_lb": 1,
+      "turns_lc": 1,
+      "r_lb": 48.0,
+      "w_lb": 7.0,
+      "r_le": 32.0,
+      "w_le": 7.0,
+      "r_lc": 44.0,
+      "w_lc": 7.0,
+      "h_bw": 115.0,
+      "w_pcb": 0.42,
+      "g_pcb": 0.3,
+      "c_pad_in": 35.0,
+      "c_in": 180.0,
+      "c_sh_out": 65.0,
+      "c_out": 135.0,
+      "v_b1": 0.92,
+      "r_damp": 350.0
+    },
+    "s21_db": 5.9807,
+    "s11_db": -2.8894,
+    "s22_db": -6.1749,
+    "nf_db": 3.8955,
+    "nf_min_db": 2.7574,
+    "k_min_1_61ghz": 101.288,
+    "fom": -158.589,
+    "drc": {
+      "klayout_ihp_violations": {
+        "lb.gds": 0,
+        "le.gds": 0,
+        "lc.gds": 0
+      },
+      "klayout_ihp_total": 0,
+      "kicad_violations": 0,
+      "kicad_unconnected": 0
+    }
+  },
+  "evolved": {
+    "params": {
+      "nx": 8,
+      "turns_lb": 1,
+      "turns_lc": 1,
+      "r_lb": 62.0,
+      "w_lb": 5.0,
+      "r_le": 18.0,
+      "w_le": 12.0,
+      "r_lc": 58.06894,
+      "w_lc": 6.84445,
+      "h_bw": 150.0,
+      "w_pcb": 0.64,
+      "g_pcb": 0.23473,
+      "c_pad_in": 1.0,
+      "c_in": 650.0,
+      "c_sh_out": 65.78616,
+      "c_out": 40.6403,
+      "v_b1": 0.89896,
+      "r_damp": 380.0
+    },
+    "s21_db": 15.7092,
+    "s11_db": -20.0093,
+    "s22_db": -22.2417,
+    "nf_db": 2.2447,
+    "nf_min_db": 2.1358,
+    "k_min_1_61ghz": 32.3077,
+    "b1f_min_1_61ghz": 0.0087,
+    "fom": 27.179,
+    "drc": {
+      "klayout_ihp_violations": {
+        "lb.gds": 0,
+        "le.gds": 0,
+        "lc.gds": 0
+      },
+      "klayout_ihp_total": 0,
+      "kicad_violations": 0,
+      "kicad_unconnected": 0
+    }
+  },
+  "g6_checks": {
+    "iters_ge_100": true,
+    "wall_lt_300s": true,
+    "s21_ge_14db": true,
+    "s11_lt_m15db": true,
+    "s22_lt_m12db": true,
+    "nf_lt_2p5db": true,
+    "k_min_gt_1p1": true,
+    "beats_baseline_all": true,
+    "klayout_ihp_drc_zero": true,
+    "kicad_pcb_drc_zero": true,
+    "chained_adjoint_verified": true
+  },
+  "all_g6_rsi_passed": true
+}

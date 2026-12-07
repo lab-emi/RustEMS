@@ -237,7 +237,7 @@ pub fn vector_fit_network(net: &NetworkData, cfg: &VectorFitConfig) -> Result<Ra
             message: "Vector Fitting requires >= 1 port and >= 2 frequency points".into(),
         });
     }
-    let max_m = (cfg.num_poles.max(2).min(nf * 2)) & !1;
+    let max_m = (cfg.num_poles.max(2).min((2 * nf).saturating_sub(1))) & !1;
     let mut candidate_orders: Vec<usize> = Vec::new();
     let mut ord = 2usize;
     while ord < max_m {
@@ -577,6 +577,9 @@ fn vf_pole_relocation_step(
     ls_rows.push(norm_row);
 
     let total_rows = ls_rows.len();
+    if total_rows < n_cols {
+        return Ok(poles.to_vec());
+    }
     let mut mat = Mat::<f64>::zeros(total_rows, n_cols);
     let mut rhs = Mat::<f64>::zeros(total_rows, 1);
     for (r, row) in ls_rows.iter().enumerate() {
@@ -809,5 +812,38 @@ mod tests {
         let subckt = model.to_spice_subckt("ind_1nh").expect("spice export");
         assert!(subckt.contains(".subckt ind_1nh p1 p2 gnd"));
         assert!(subckt.contains(".ends ind_1nh"));
+    }
+
+    #[test]
+    fn vector_fit_handles_sparse_frequency_grids_without_panicking() {
+        let l = 0.5e-9_f64;
+        let r = 1.5_f64;
+        for freqs in [vec![1.0e9, 28.0e9], vec![1.0e9, 28.0e9, 55.0e9]] {
+            let mats: Vec<CMat> = freqs
+                .iter()
+                .map(|&f| {
+                    let jw = Complex64::new(0.0, 2.0 * PI * f);
+                    let y_ser = Complex64::new(1.0, 0.0) / (Complex64::new(r, 0.0) + jw * l);
+                    let mut y = CMat::zeros(2);
+                    y.set(0, 0, y_ser);
+                    y.set(1, 1, y_ser);
+                    y.set(0, 1, -y_ser);
+                    y.set(1, 0, -y_ser);
+                    y_to_s(&y, &[50.0, 50.0]).expect("y_to_s")
+                })
+                .collect();
+            let net = NetworkData::new(2, 50.0, freqs, mats);
+            let model = vector_fit_network(
+                &net,
+                &VectorFitConfig {
+                    num_poles: 8,
+                    iterations: 8,
+                    target_rms: 1.0e-3,
+                    enforce_passivity: true,
+                },
+            )
+            .expect("sparse vf fit");
+            assert!(model.max_broadband_sv <= 1.0 + 1.0e-6);
+        }
     }
 }
