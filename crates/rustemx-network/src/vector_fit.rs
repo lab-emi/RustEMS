@@ -226,7 +226,8 @@ impl RationalModel {
 }
 
 /// Fits a multi-port [`NetworkData`] scattering sweep with Gustavsen Vector Fitting and
-/// broadband passivity enforcement.
+/// broadband passivity enforcement, automatically selecting the cleanest minimal pole order
+/// up to `cfg.num_poles` so smooth passives never suffer out-of-band Froissart doublets.
 pub fn vector_fit_network(net: &NetworkData, cfg: &VectorFitConfig) -> Result<RationalModel> {
     let nf = net.frequencies_hz.len();
     let n = net.num_ports;
@@ -236,25 +237,63 @@ pub fn vector_fit_network(net: &NetworkData, cfg: &VectorFitConfig) -> Result<Ra
             message: "Vector Fitting requires >= 1 port and >= 2 frequency points".into(),
         });
     }
-    let m_poles = (cfg.num_poles.max(2).min(nf * 2)) & !1; // even count of conjugate pairs
+    let max_m = (cfg.num_poles.max(2).min(nf * 2)) & !1;
+    let mut candidate_orders: Vec<usize> = Vec::new();
+    let mut ord = 2usize;
+    while ord < max_m {
+        candidate_orders.push(ord);
+        ord += 2;
+    }
+    candidate_orders.push(max_m);
+
+    let mut best: Option<RationalModel> = None;
+    for m_poles in candidate_orders {
+        let model = vector_fit_fixed_order(net, cfg, m_poles)?;
+        let passive_ok = !cfg.enforce_passivity || model.max_broadband_sv <= 1.0 + 1.0e-6;
+        if passive_ok && model.rms_error <= cfg.target_rms {
+            return Ok(model);
+        }
+        let replace = match &best {
+            None => true,
+            Some(prev) => {
+                let prev_ok = !cfg.enforce_passivity || prev.max_broadband_sv <= 1.0 + 1.0e-6;
+                (passive_ok && !prev_ok)
+                    || (passive_ok == prev_ok && model.rms_error < prev.rms_error)
+            }
+        };
+        if replace {
+            best = Some(model);
+        }
+    }
+    Ok(best.expect("at least one candidate order evaluated"))
+}
+
+fn vector_fit_fixed_order(
+    net: &NetworkData,
+    cfg: &VectorFitConfig,
+    m_poles: usize,
+) -> Result<RationalModel> {
+    let n = net.num_ports;
     let n_pairs = m_poles / 2;
     let f_min = net.frequencies_hz[0].max(1.0e6);
     let f_max = *net.frequencies_hz.last().expect("nf >= 2");
-    let w_min = 2.0 * PI * f_min;
-    let w_max = 2.0 * PI * f_max;
+    let w_scale = (2.0 * PI * f_max).max(1.0);
+    let w_min_n = (2.0 * PI * f_min) / w_scale;
+    let w_max_n = 1.0_f64;
 
-    // Initialize weakly damped complex-conjugate starting poles linearly spaced across [w_min, w_max].
-    let mut poles: Vec<Complex64> = Vec::with_capacity(m_poles);
+    // Initialize moderately damped complex-conjugate starting poles linearly spaced across [w_min_n, 1.0]
+    // in normalized O(1) frequency coordinates so the QR/LS matrices stay O(1) conditioned!
+    let mut poles_n: Vec<Complex64> = Vec::with_capacity(m_poles);
     for k in 0..n_pairs {
         let frac = if n_pairs == 1 {
             0.5
         } else {
             (k as f64 + 0.5) / (n_pairs as f64)
         };
-        let beta = w_min + frac * (w_max - w_min);
-        let alpha = 0.02 * beta;
-        poles.push(Complex64::new(-alpha, beta));
-        poles.push(Complex64::new(-alpha, -beta));
+        let beta = w_min_n + frac * (w_max_n - w_min_n);
+        let alpha = 0.08 * beta.max(0.1);
+        poles_n.push(Complex64::new(-alpha, beta));
+        poles_n.push(Complex64::new(-alpha, -beta));
     }
 
     // Collect upper-triangular reciprocal entries (i <= j) to fit simultaneously with shared poles.
@@ -265,74 +304,106 @@ pub fn vector_fit_network(net: &NetworkData, cfg: &VectorFitConfig) -> Result<Ra
         }
     }
     let n_chan = pairs.len();
-    let s_vals: Vec<Complex64> = net
+    let s_vals_n: Vec<Complex64> = net
         .frequencies_hz
         .iter()
-        .map(|&f| Complex64::new(0.0, 2.0 * PI * f))
+        .map(|&f| Complex64::new(0.0, (2.0 * PI * f) / w_scale))
         .collect();
 
-    // Pole-relocation loop (Gustavsen Sanathanan-Koerner relaxed VF).
+    // Pole-relocation loop (Gustavsen Sanathanan-Koerner relaxed VF in O(1) normalized units).
     for _iter in 0..cfg.iterations {
-        let new_poles = vf_pole_relocation_step(&s_vals, net, &pairs, &poles)?;
-        poles = new_poles;
+        let new_poles = vf_pole_relocation_step(&s_vals_n, net, &pairs, &poles_n)?;
+        poles_n = new_poles;
     }
 
-    // Final residue + D fit with fixed stable poles, enforcing real symmetry on D and conjugate residues.
-    let (mut residues, mut d_matrix) = fit_residues_and_d(&s_vals, net, &pairs, &poles)?;
-    // Symmetrize lower triangle strictly (reciprocity)
-    for i in 0..n {
-        for j in (i + 1)..n {
-            let d_avg = (d_matrix.get(i, j) + d_matrix.get(j, i)) * 0.5;
-            d_matrix.set(i, j, Complex64::new(d_avg.re, 0.0));
-            d_matrix.set(j, i, Complex64::new(d_avg.re, 0.0));
-            for rm in &mut residues {
-                let r_avg = (rm.get(i, j) + rm.get(j, i)) * 0.5;
-                rm.set(i, j, r_avg);
-                rm.set(j, i, r_avg);
-            }
-        }
-        d_matrix.set(i, i, Complex64::new(d_matrix.get(i, i).re, 0.0));
-    }
-
-    let mut model = RationalModel {
-        num_ports: n,
-        z0_ohm: net.z0_ohm.clone(),
-        poles,
-        residues,
-        d_matrix,
-        rms_error: 0.0,
-        max_broadband_sv: 0.0,
-    };
-
-    // Passivity enforcement: scan dense broadband grid [0, 3*f_max] + asymptote D, and apply
-    // minimal spectral contraction on residues / D if any singular value exceeds 1.0.
-    let mut max_sv = evaluate_broadband_max_sv(&model, f_max)?;
-    if cfg.enforce_passivity && max_sv > 1.0 {
-        // First ensure asymptotic feedthrough D is strictly passive (sigma_max(D) <= 0.999999)
-        let sv_d = model.d_matrix.max_singular_value()?;
-        if sv_d > 0.999_999 {
-            let scale = 0.999_999 / sv_d;
-            for v in &mut model.d_matrix.data {
-                *v *= scale;
-            }
-        }
-        // Iteratively contract overall scattering norm cleanly when needed (guaranteed strictly passive)
-        for _ in 0..8 {
-            max_sv = evaluate_broadband_max_sv(&model, f_max)?;
-            if max_sv <= 1.0 {
-                break;
-            }
-            let scale = 0.999_999 / max_sv;
-            for v in &mut model.d_matrix.data {
-                *v *= scale;
-            }
-            for rm in &mut model.residues {
-                for v in &mut rm.data {
-                    *v *= scale;
+    // Final residue + D fit with iterative localized passivity enforcement (Gustavsen-Semlyen):
+    // any frequency in [0, 3*f_max] violating sigma_max(S) > 1 gets added as a projected passive
+    // target sample rather than globally scaling down the entire passband!
+    let mut extra_constraints: Vec<(Complex64, CMat, f64)> = Vec::new();
+    let fit_from_constraints = |extra: &[(Complex64, CMat, f64)]| -> Result<RationalModel> {
+        let (mut residues_n, mut d_matrix) =
+            fit_residues_and_d(&s_vals_n, net, &pairs, &poles_n, extra)?;
+        // Enforce exact reciprocity (S = S^T) and real symmetric D
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let d_avg = (d_matrix.get(i, j) + d_matrix.get(j, i)) * 0.5;
+                d_matrix.set(i, j, Complex64::new(d_avg.re, 0.0));
+                d_matrix.set(j, i, Complex64::new(d_avg.re, 0.0));
+                for rm in &mut residues_n {
+                    let r_avg = (rm.get(i, j) + rm.get(j, i)) * 0.5;
+                    rm.set(i, j, r_avg);
+                    rm.set(j, i, r_avg);
                 }
             }
+            d_matrix.set(i, i, Complex64::new(d_matrix.get(i, i).re, 0.0));
         }
-        max_sv = evaluate_broadband_max_sv(&model, f_max)?;
+        // Un-normalize poles and residues back to rad/s
+        let poles: Vec<Complex64> = poles_n.iter().map(|&p| p * w_scale).collect();
+        let residues: Vec<CMat> = residues_n
+            .into_iter()
+            .map(|mut rm| {
+                for v in &mut rm.data {
+                    *v *= w_scale;
+                }
+                rm
+            })
+            .collect();
+        Ok(RationalModel {
+            num_ports: n,
+            z0_ohm: net.z0_ohm.clone(),
+            poles,
+            residues,
+            d_matrix,
+            rms_error: 0.0,
+            max_broadband_sv: 0.0,
+        })
+    };
+
+    let mut model = fit_from_constraints(&extra_constraints)?;
+    let (mut max_sv, mut worst_f) = evaluate_broadband_max_sv_loc(&model, f_max)?;
+    if cfg.enforce_passivity && max_sv > 1.0 + 1.0e-7 {
+        for _pass_iter in 0..10 {
+            if max_sv <= 1.0 + 1.0e-7 {
+                break;
+            }
+            if let Some(fv) = worst_f {
+                let s_viol = model.eval_s(fv);
+                let s_proj = project_cmat_passive(&s_viol, 0.999_95);
+                extra_constraints.push((
+                    Complex64::new(0.0, (2.0 * PI * fv) / w_scale),
+                    s_proj,
+                    1.5,
+                ));
+            } else {
+                // Asymptote D violation: anchor at high frequency 10*f_max
+                let s_proj = project_cmat_passive(&model.d_matrix, 0.999_95);
+                extra_constraints.push((Complex64::new(0.0, 20.0), s_proj, 1.5));
+            }
+            model = fit_from_constraints(&extra_constraints)?;
+            let (sv, wf) = evaluate_broadband_max_sv_loc(&model, f_max)?;
+            max_sv = sv;
+            worst_f = wf;
+        }
+        // Final tiny safety clamp ONLY if residual overshoot remains above 1.0 + 1e-7
+        if max_sv > 1.0 + 1.0e-7 {
+            for _ in 0..4 {
+                let (sv, _) = evaluate_broadband_max_sv_loc(&model, f_max)?;
+                max_sv = sv;
+                if max_sv <= 1.0 + 1.0e-7 {
+                    break;
+                }
+                let scale = 0.999_999 / max_sv;
+                for v in &mut model.d_matrix.data {
+                    *v *= scale;
+                }
+                for rm in &mut model.residues {
+                    for v in &mut rm.data {
+                        *v *= scale;
+                    }
+                }
+            }
+            max_sv = evaluate_broadband_max_sv_loc(&model, f_max)?.0;
+        }
     }
     model.max_broadband_sv = max_sv;
 
@@ -352,24 +423,72 @@ pub fn vector_fit_network(net: &NetworkData, cfg: &VectorFitConfig) -> Result<Ra
     Ok(model)
 }
 
-/// Evaluates $\max_{\omega \in [0, 3\omega_{\max}] \cup \{\infty\}} \sigma_{\max}(S(j\omega))$.
-fn evaluate_broadband_max_sv(model: &RationalModel, f_max: f64) -> Result<f64> {
+/// Evaluates $\max_{\omega \in [0, 3\omega_{\max}] \cup \{\infty\}} \sigma_{\max}(S(j\omega))$
+/// and returns `(max_sv, Some(worst_freq_hz))` (or `None` if worst is at $\infty$, i.e. $D$).
+fn evaluate_broadband_max_sv_loc(model: &RationalModel, f_max: f64) -> Result<(f64, Option<f64>)> {
     let mut max_sv = model.d_matrix.max_singular_value()?;
-    let samples = 256usize;
+    let mut worst_f: Option<f64> = None;
+    let samples = 300usize;
     for k in 0..=samples {
-        let f = (k as f64 / samples as f64) * (2.5 * f_max);
+        let f = (k as f64 / samples as f64) * (3.0 * f_max);
         let sv = model.eval_s(f).max_singular_value()?;
-        max_sv = max_sv.max(sv);
+        if sv > max_sv {
+            max_sv = sv;
+            worst_f = Some(f);
+        }
     }
     // Also probe right near every pole's imaginary frequency where peaks occur
     for &p in &model.poles {
         if p.im >= 0.0 {
             let fp = p.im / (2.0 * PI);
             let sv = model.eval_s(fp).max_singular_value()?;
-            max_sv = max_sv.max(sv);
+            if sv > max_sv {
+                max_sv = sv;
+                worst_f = Some(fp);
+            }
         }
     }
-    Ok(max_sv)
+    Ok((max_sv, worst_f))
+}
+
+/// Projects a complex symmetric scattering matrix onto the passive ball `sigma_max(S) <= cap`.
+fn project_cmat_passive(s: &CMat, cap: f64) -> CMat {
+    let n = s.n;
+    let mut m = Mat::<c64>::zeros(n, n);
+    for r in 0..n {
+        for c in 0..n {
+            let v = s.get(r, c);
+            m.write(r, c, c64::new(v.re, v.im));
+        }
+    }
+    let svd = m.thin_svd();
+    let u = svd.u();
+    let sval = svd.s_diagonal();
+    let v = svd.v();
+    let mut out = CMat::zeros(n);
+    for r in 0..n {
+        for c in 0..n {
+            let mut acc = Complex64::new(0.0, 0.0);
+            for k in 0..n {
+                let sk = sval.read(k).re.abs().min(cap);
+                let urk = u.read(r, k);
+                let vck = v.read(c, k);
+                let uk = Complex64::new(urk.re, urk.im);
+                let vkc = Complex64::new(vck.re, -vck.im);
+                acc += uk * sk * vkc;
+            }
+            out.set(r, c, acc);
+        }
+    }
+    // Re-symmetrize cleanly
+    for r in 0..n {
+        for c in (r + 1)..n {
+            let avg = (out.get(r, c) + out.get(c, r)) * 0.5;
+            out.set(r, c, avg);
+            out.set(c, r, avg);
+        }
+    }
+    out
 }
 
 /// One Gustavsen relaxed Vector Fitting pole-relocation step:
@@ -483,7 +602,7 @@ fn vf_pole_relocation_step(
     let mut idx = 0usize;
     while idx < m {
         let p = poles[idx];
-        if p.im.abs() < 1.0e-6 * p.re.abs().max(1.0) {
+        if p.im.abs() < 1.0e-6 * p.re.abs().max(1.0e-6) {
             h_mat.write(idx, idx, p.re);
             b_vec[idx] = 1.0;
             idx += 1;
@@ -512,14 +631,14 @@ fn vf_pole_relocation_step(
         if !ev.re.is_finite() || !ev.im.is_finite() {
             return Ok(poles.to_vec());
         }
-        // Flip any RHP pole into strict LHP (Gustavsen stability enforcement)
-        let re = -ev.re.abs().max(1.0e3);
+        // Flip any RHP pole into strict LHP (Gustavsen stability enforcement in normalized O(1) units)
+        let re = -ev.re.abs().max(1.0e-5);
         if ev.im.abs() > 1.0e-3 * re.abs() {
             let im = ev.im.abs();
             new_poles.push(Complex64::new(re, im));
             new_poles.push(Complex64::new(re, -im));
             // Skip conjugate partner if adjacent
-            if k + 1 < eigs.len() && (eigs[k + 1].im + ev.im).abs() < 1.0e-3 * im.max(1.0) {
+            if k + 1 < eigs.len() && (eigs[k + 1].im + ev.im).abs() < 1.0e-3 * im.max(1.0e-6) {
                 k += 2;
             } else {
                 k += 1;
@@ -536,26 +655,36 @@ fn vf_pole_relocation_step(
     Ok(new_poles)
 }
 
-/// Solves linear least squares for complex residues `R_m` and real feedthrough `D` given fixed poles.
+/// Solves linear least squares for complex residues `R_m` and real feedthrough `D` given fixed poles
+/// plus optional weighted passivity-projection constraints `(s_norm, S_target, weight)`.
 fn fit_residues_and_d(
     s_vals: &[Complex64],
     net: &NetworkData,
     pairs: &[(usize, usize)],
     poles: &[Complex64],
+    extra: &[(Complex64, CMat, f64)],
 ) -> Result<(Vec<CMat>, CMat)> {
     let m = poles.len();
     let nf = s_vals.len();
+    let ne = extra.len();
     let n = net.num_ports;
-    let phi = build_real_pole_basis(s_vals, poles);
+    let mut all_s: Vec<Complex64> = Vec::with_capacity(nf + ne);
+    all_s.extend_from_slice(s_vals);
+    for (se, _, _) in extra {
+        all_s.push(*se);
+    }
+    let phi = build_real_pole_basis(&all_s, poles);
+    let total_f = nf + ne;
 
-    let mut a = Mat::<f64>::zeros(2 * nf, m + 1);
-    for fi in 0..nf {
+    let mut a = Mat::<f64>::zeros(2 * total_f, m + 1);
+    for fi in 0..total_f {
+        let w = if fi < nf { 1.0 } else { extra[fi - nf].2 };
         for col in 0..m {
-            let v = phi[fi * m + col];
+            let v = phi[fi * m + col] * w;
             a.write(2 * fi, col, v.re);
             a.write(2 * fi + 1, col, v.im);
         }
-        a.write(2 * fi, m, 1.0);
+        a.write(2 * fi, m, w);
         a.write(2 * fi + 1, m, 0.0);
     }
     let qr = a.qr();
@@ -564,11 +693,16 @@ fn fit_residues_and_d(
     let mut d_matrix = CMat::zeros(n);
 
     for &(pi, pj) in pairs {
-        let mut rhs = Mat::<f64>::zeros(2 * nf, 1);
+        let mut rhs = Mat::<f64>::zeros(2 * total_f, 1);
         for fi in 0..nf {
             let f_val = net.s_matrices[fi].get(pi, pj);
             rhs.write(2 * fi, 0, f_val.re);
             rhs.write(2 * fi + 1, 0, f_val.im);
+        }
+        for (ei, (_, smat, w)) in extra.iter().enumerate() {
+            let f_val = smat.get(pi, pj) * (*w);
+            rhs.write(2 * (nf + ei), 0, f_val.re);
+            rhs.write(2 * (nf + ei) + 1, 0, f_val.im);
         }
         let x = qr.solve_lstsq(&rhs);
         let d_val = Complex64::new(x.read(m, 0), 0.0);
@@ -578,7 +712,7 @@ fn fit_residues_and_d(
         let mut idx = 0usize;
         while idx < m {
             let p = poles[idx];
-            if p.im.abs() < 1.0e-6 * p.re.abs().max(1.0) {
+            if p.im.abs() < 1.0e-6 * p.re.abs().max(1.0e-6) {
                 let r = Complex64::new(x.read(idx, 0), 0.0);
                 residues[idx].set(pi, pj, r);
                 residues[idx].set(pj, pi, r);
@@ -609,7 +743,7 @@ fn build_real_pole_basis(s_vals: &[Complex64], poles: &[Complex64]) -> Vec<Compl
         let mut idx = 0usize;
         while idx < m {
             let p = poles[idx];
-            if p.im.abs() < 1.0e-6 * p.re.abs().max(1.0) {
+            if p.im.abs() < 1.0e-6 * p.re.abs().max(1.0e-6) {
                 phi[fi * m + idx] = Complex64::new(1.0, 0.0) / (s - p);
                 idx += 1;
             } else {

@@ -266,16 +266,34 @@ mod metal_impl {
                 message: e.0,
             })?;
 
-        // Diagonal row scaling improves FP32 conditioning before LU factorization.
+        // Two-sided Ruiz row/column equilibration dramatically reduces condition number on
+        // multi-scale EM matrices (port ties + inductive branches + capacitive panels) so FP32
+        // Metal GPU Schur-complement LU + f64 iterative refinement converges to <= 1e-12!
         let mut row_scale = vec![1.0_f64; n];
-        for r in 0..n {
-            let mut max_abs = 0.0_f64;
-            let off = r * n;
-            for c in 0..n {
-                max_abs = max_abs.max(a_row_major[off + c].norm());
+        let mut col_scale = vec![1.0_f64; n];
+        for _sweep in 0..3 {
+            let mut r_max = vec![0.0_f64; n];
+            let mut c_max = vec![0.0_f64; n];
+            for r in 0..n {
+                let rs = row_scale[r];
+                let off = r * n;
+                for c in 0..n {
+                    let v = a_row_major[off + c].norm() * rs * col_scale[c];
+                    if v > r_max[r] {
+                        r_max[r] = v;
+                    }
+                    if v > c_max[c] {
+                        c_max[c] = v;
+                    }
+                }
             }
-            if max_abs > 1.0e-30 {
-                row_scale[r] = 1.0 / max_abs;
+            for i in 0..n {
+                if r_max[i] > 1.0e-30 {
+                    row_scale[i] /= r_max[i].sqrt();
+                }
+                if c_max[i] > 1.0e-30 {
+                    col_scale[i] /= c_max[i].sqrt();
+                }
             }
         }
 
@@ -288,10 +306,10 @@ mod metal_impl {
         {
             let lu_slice = d_a.as_mut_slice();
             for r in 0..n {
-                let s = row_scale[r];
+                let rs = row_scale[r];
                 let off = r * n;
                 for c in 0..n {
-                    let v = a_row_major[off + c] * s;
+                    let v = a_row_major[off + c] * (rs * col_scale[c]);
                     lu_slice[off + c] = [v.re as f32, v.im as f32];
                 }
             }
@@ -409,7 +427,7 @@ mod metal_impl {
                 }
                 y[i] = acc;
             }
-            // Backward substitution U x = y.
+            // Backward substitution U z = y, then undo column equilibration x = D_c z.
             for i in (0..n).rev() {
                 let mut acc = y[i];
                 let row_i = i * n;
@@ -419,6 +437,9 @@ mod metal_impl {
                 }
                 let dv = lu[row_i + i];
                 y[i] = acc / Complex64::new(f64::from(dv[0]), f64::from(dv[1]));
+            }
+            for i in 0..n {
+                y[i] *= col_scale[i];
             }
             y
         };
@@ -433,7 +454,7 @@ mod metal_impl {
                 continue;
             }
             let mut x = solve_lu_f32(rhs);
-            for _iter in 0..6 {
+            for _iter in 0..10 {
                 let mut r_sq = 0.0_f64;
                 for r in 0..n {
                     let off = r * n;

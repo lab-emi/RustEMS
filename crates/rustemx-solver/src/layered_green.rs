@@ -16,6 +16,7 @@ use faer::Mat;
 use faer::complex_native::c64;
 use faer::prelude::SpSolverLstsq;
 use num_complex::Complex64;
+use rayon::prelude::*;
 use rustemx_stack::{BoundaryKind, C0, EPS0, MU0, NM_TO_M, Stackup, TWO_PI};
 
 /// One dielectric stratum in meters at a fixed angular frequency $\omega$.
@@ -98,6 +99,8 @@ pub struct RadialGreenTable {
     pub log_rho_min: f64,
     pub log_rho_max: f64,
     pub n_samples: usize,
+    /// Exact $k_\rho \to \infty$ direct scalar-potential singularity amplitude (`0` across distinct strata).
+    pub direct_gq: Complex64,
     /// Smooth cancellation-free envelopes $4\pi r_{\text{dir}} e^{+j k_s r_{\text{dir}}} G(\rho)$.
     pub env_ga_xx: Vec<Complex64>,
     pub env_ga_zz: Vec<Complex64>,
@@ -533,19 +536,29 @@ impl StratifiedMedium {
             }
         }
 
-        // Contour 2: Real-axis tail [k_arch_end, k_tail_max] bounded to <= 1.5 J0 periods per panel
-        let h_char = self.nearest_interface_dist(z_src_m).max(1.0e-6);
-        let k_tail_end =
-            (k_arch_end + 35.0 / h_char.min(rho_m.max(1.0e-6))).min(k_arch_end + 5.0e7);
+        // Contour 2: Real-axis tail [k_arch_end, k_tail_max] bounded to <= 1.5 J0 periods per panel.
+        // Scale tail cutoff to resolve both thin MIM slabs (~40 nm) and thick PCB laminates (~254 um).
+        let h_iface = self.nearest_interface_dist(z_src_m);
+        let h_char = if dz > 1.0e-10 {
+            dz.min(if h_iface > 1.0e-10 { h_iface } else { dz })
+        } else if h_iface > 1.0e-10 {
+            h_iface
+        } else {
+            1.0e-6
+        }
+        .max(1.0e-8);
+        let k_scale = h_char.min(rho_m.max(1.0e-8));
+        let k_tail_end = (k_arch_end + 36.0 / k_scale).min(k_arch_end + 2.0e9);
         let mut a = k_arch_end;
-        let max_step = 4.5 / rho_m.max(1.0e-7);
+        let max_step = 4.2 / rho_m.max(1.0e-9);
         for _ in 0..500 {
             if a >= k_tail_end {
                 break;
             }
             let b = (a * 1.45).min(a + max_step).min(k_tail_end);
-            let mut panel_norm = 0.0_f64;
-            for &(xi, wi) in &GL16 {
+            let mut panel_q = 0.0_f64;
+            let mut panel_a = 0.0_f64;
+            for &(xi, wi) in &GL8 {
                 let kr_r = 0.5 * (b - a) * xi + 0.5 * (b + a);
                 let dkr = 0.5 * (b - a) * wi;
                 let kr = Complex64::new(kr_r, 0.0);
@@ -555,11 +568,12 @@ impl StratifiedMedium {
                 acc_axx += ra * w;
                 acc_azz += rz * w;
                 acc_q += rq * w;
-                panel_norm = panel_norm.max((rq * w).norm() + (ra * w).norm());
+                panel_q = panel_q.max((rq * w).norm());
+                panel_a = panel_a.max((ra * w).norm()).max((rz * w).norm());
             }
-            if panel_norm
-                < 1.0e-12 * (acc_q.norm() + acc_axx.norm() + dir_q.norm() * dir_kernel.norm())
-            {
+            let scale_q = acc_q.norm() + dir_q.norm() * dir_kernel.norm();
+            let scale_a = acc_axx.norm() + acc_azz.norm() + dir_axx.norm() * dir_kernel.norm();
+            if panel_q < 1.0e-11 * scale_q && panel_a < 1.0e-11 * scale_a {
                 break;
             }
             a = b;
@@ -743,19 +757,26 @@ impl StratifiedMedium {
         let log_rho_max = rho_max_m.max(rho_min_m * 2.0).ln();
         let j = Complex64::new(0.0, 1.0);
 
+        let samples: Vec<(Complex64, Complex64, Complex64)> = (0..n)
+            .into_par_iter()
+            .map(|i| {
+                let lr = log_rho_min + (i as f64 / (n - 1) as f64) * (log_rho_max - log_rho_min);
+                let rho = lr.exp();
+                let (ga_xx, ga_zz, gq) = self.sommerfeld_eval(rho, z_obs_m, z_src_m);
+                let r_dir = rho.hypot(dz_m).max(1.0e-12);
+                let inv_k = (4.0 * PI * r_dir) * (j * k_src * r_dir).exp();
+                (ga_xx * inv_k, ga_zz * inv_k, gq * inv_k)
+            })
+            .collect();
         let mut env_ga_xx = Vec::with_capacity(n);
         let mut env_ga_zz = Vec::with_capacity(n);
         let mut env_gq = Vec::with_capacity(n);
-        for i in 0..n {
-            let lr = log_rho_min + (i as f64 / (n - 1) as f64) * (log_rho_max - log_rho_min);
-            let rho = lr.exp();
-            let (ga_xx, ga_zz, gq) = self.sommerfeld_eval(rho, z_obs_m, z_src_m);
-            let r_dir = rho.hypot(dz_m).max(1.0e-12);
-            let inv_k = (4.0 * PI * r_dir) * (j * k_src * r_dir).exp();
-            env_ga_xx.push(ga_xx * inv_k);
-            env_ga_zz.push(ga_zz * inv_k);
-            env_gq.push(gq * inv_k);
+        for (a_xx, a_zz, q) in samples {
+            env_ga_xx.push(a_xx);
+            env_ga_zz.push(a_zz);
+            env_gq.push(q);
         }
+        let (_, _, direct_gq) = self.direct_term_amplitudes(z_obs_m, z_src_m);
         RadialGreenTable {
             z_obs_m,
             z_src_m,
@@ -764,6 +785,7 @@ impl StratifiedMedium {
             log_rho_min,
             log_rho_max,
             n_samples: n,
+            direct_gq,
             env_ga_xx,
             env_ga_zz,
             env_gq,
@@ -948,6 +970,18 @@ pub fn bessel_j0_complex(z: Complex64) -> Complex64 {
         (Complex64::new(2.0 / PI, 0.0) / z).sqrt() * (p * theta.cos() - q * theta.sin())
     }
 }
+
+/// 8-point Gauss-Legendre nodes and weights on `[-1, 1]`.
+const GL8: [(f64, f64); 8] = [
+    (-0.960_289_856_497_536_3, 0.101_228_536_290_376_26),
+    (-0.796_666_477_413_626_7, 0.222_381_034_453_374_48),
+    (-0.525_532_409_916_329, 0.313_706_645_877_887_3),
+    (-0.183_434_642_495_649_8, 0.362_683_783_378_362),
+    (0.183_434_642_495_649_8, 0.362_683_783_378_362),
+    (0.525_532_409_916_329, 0.313_706_645_877_887_3),
+    (0.796_666_477_413_626_7, 0.222_381_034_453_374_48),
+    (0.960_289_856_497_536_3, 0.101_228_536_290_376_26),
+];
 
 /// 16-point Gauss-Legendre nodes and weights on `[-1, 1]`.
 const GL16: [(f64, f64); 16] = [

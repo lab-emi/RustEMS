@@ -5,3 +5,7 @@
 .DS_Store
 AGENTS.md
 HANDOFF.md
+__pycache__/
+*.pyc
+*.kicad_pcb-bak
+*.lck

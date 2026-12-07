@@ -854,10 +854,7 @@ fn parse_zone(
         ensure_known_layer(known_copper, &layer, "filled_polygon")?;
         let pts = parse_pts_list(fp);
         if pts.len() >= 3 {
-            let mut poly = Polygon2Nm {
-                outer: pts,
-                holes: Vec::new(),
-            };
+            let mut poly = decompose_keyhole_ring(pts);
             poly.normalize();
             if Polygon2Nm::ring_signed_area2(&poly.outer).abs() > 0 {
                 conductors.push(ConductorShape {
@@ -873,6 +870,92 @@ fn parse_zone(
         }
     }
     Ok(())
+}
+
+/// Splits KiCad zone keyhole-slit polygons (where an interior antipad hole is joined to the outer
+/// boundary by a pair of coincident opposite edges or a pinch vertex) into clean `(outer, holes)`.
+fn decompose_keyhole_ring(raw_pts: Vec<Point2Nm>) -> Polygon2Nm {
+    fn clean_ring(pts: Vec<Point2Nm>) -> Vec<Point2Nm> {
+        let mut out: Vec<Point2Nm> = Vec::with_capacity(pts.len());
+        for p in pts {
+            if out.last().copied() != Some(p) {
+                out.push(p);
+            }
+        }
+        while out.len() > 1 && out.first() == out.last() {
+            out.pop();
+        }
+        out
+    }
+
+    fn split_recursive(ring: Vec<Point2Nm>, acc: &mut Vec<Vec<Point2Nm>>) {
+        let v = clean_ring(ring);
+        let m = v.len();
+        if m < 3 {
+            return;
+        }
+        // 1. Exact opposite-edge keyhole slit: v[a] == v[b+1] and v[a+1] == v[b]
+        for a in 0..m {
+            let a1 = (a + 1) % m;
+            for b in (a + 2)..m {
+                let b1 = (b + 1) % m;
+                if b1 == a {
+                    continue;
+                }
+                if v[a] == v[b1] && v[a1] == v[b] {
+                    let mut r1 = Vec::with_capacity(m);
+                    r1.extend_from_slice(&v[..=a]);
+                    if b + 2 <= m {
+                        r1.extend_from_slice(&v[(b + 2)..]);
+                    }
+                    let r2 = v[(a + 1)..b].to_vec();
+                    split_recursive(r1, acc);
+                    split_recursive(r2, acc);
+                    return;
+                }
+            }
+        }
+        // 2. Repeated pinch vertex: v[a] == v[b]
+        for a in 0..m {
+            for b in (a + 2)..m {
+                if v[a] == v[b] && (m - (b - a)) >= 3 && (b - a) >= 3 {
+                    let mut r1 = Vec::with_capacity(m - (b - a));
+                    r1.extend_from_slice(&v[..a]);
+                    r1.extend_from_slice(&v[b..]);
+                    let r2 = v[a..b].to_vec();
+                    split_recursive(r1, acc);
+                    split_recursive(r2, acc);
+                    return;
+                }
+            }
+        }
+        if Polygon2Nm::ring_signed_area2(&v).abs() > 0 {
+            acc.push(v);
+        }
+    }
+
+    let mut rings = Vec::new();
+    split_recursive(raw_pts, &mut rings);
+    if rings.is_empty() {
+        return Polygon2Nm {
+            outer: Vec::new(),
+            holes: Vec::new(),
+        };
+    }
+    let mut best_idx = 0usize;
+    let mut best_area = 0i128;
+    for (i, r) in rings.iter().enumerate() {
+        let a = Polygon2Nm::ring_signed_area2(r).abs();
+        if a > best_area {
+            best_area = a;
+            best_idx = i;
+        }
+    }
+    let outer = rings.swap_remove(best_idx);
+    Polygon2Nm {
+        outer,
+        holes: rings,
+    }
 }
 
 fn resolve_kicad_ports(

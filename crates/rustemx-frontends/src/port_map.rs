@@ -6,7 +6,7 @@
 use std::fs;
 use std::path::Path;
 
-use rustemx_geom::PortKind;
+use rustemx_geom::{Point2Nm, Port, PortKind, PortTerminal};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{FrontendError, Result};
@@ -85,5 +85,53 @@ impl PortMap {
             });
         }
         Ok(map)
+    }
+
+    /// Resolves coordinate-based port entries into canonical [`Port`]s for GDSII/scene import.
+    pub fn to_coordinate_ports(&self) -> Result<Vec<Port>> {
+        let mut out = Vec::with_capacity(self.ports.len());
+        let to_term = |spec: &PortTerminalSpec, port_name: &str| -> Result<PortTerminal> {
+            match spec {
+                PortTerminalSpec::Coordinate {
+                    layer,
+                    x_mm,
+                    y_mm,
+                    width_mm,
+                    direction_deg,
+                    net,
+                } => Ok(PortTerminal {
+                    layer: layer.clone(),
+                    center_nm: Point2Nm::new(
+                        (x_mm * 1.0e6).round() as i64,
+                        (y_mm * 1.0e6).round() as i64,
+                    ),
+                    width_nm: (width_mm * 1.0e6).round() as i64,
+                    direction_deg: *direction_deg,
+                    net: net.clone(),
+                }),
+                PortTerminalSpec::KicadPad { .. } => Err(FrontendError::Coded {
+                    code: "EMX_PORT_MAP_MODE",
+                    message: format!(
+                        "port '{port_name}' uses kicad_pad mode which is invalid for GDSII import"
+                    ),
+                }),
+            }
+        };
+        for (idx, entry) in self.ports.iter().enumerate() {
+            let positive = to_term(&entry.positive, &entry.name)?;
+            let negative = match &entry.negative {
+                Some(neg) => Some(to_term(neg, &entry.name)?),
+                None => None,
+            };
+            out.push(Port {
+                index: idx + 1,
+                name: entry.name.clone(),
+                kind: entry.kind,
+                z0_ohm: entry.z0_ohm,
+                positive,
+                negative,
+            });
+        }
+        Ok(out)
     }
 }

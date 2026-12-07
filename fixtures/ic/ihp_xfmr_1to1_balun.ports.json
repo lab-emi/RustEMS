@@ -1,0 +1,97 @@
+{
+  "schema": "rustemx.ports.v1",
+  "ports": [
+    {
+      "name": "P1",
+      "kind": "edge",
+      "z0_ohm": 50.0,
+      "positive": {
+        "mode": "coordinate",
+        "layer": "TopMetal2",
+        "x_mm": -0.009,
+        "y_mm": -0.089672,
+        "width_mm": 0.008,
+        "direction_deg": 270.0,
+        "net": "P1"
+      },
+      "negative": {
+        "mode": "coordinate",
+        "layer": "Metal1",
+        "x_mm": -0.009,
+        "y_mm": -0.089672,
+        "width_mm": 0.008,
+        "direction_deg": 270.0,
+        "net": "GND_REF"
+      }
+    },
+    {
+      "name": "P2",
+      "kind": "edge",
+      "z0_ohm": 50.0,
+      "positive": {
+        "mode": "coordinate",
+        "layer": "TopMetal2",
+        "x_mm": 0.009,
+        "y_mm": -0.089672,
+        "width_mm": 0.008,
+        "direction_deg": 270.0,
+        "net": "P2"
+      },
+      "negative": {
+        "mode": "coordinate",
+        "layer": "Metal1",
+        "x_mm": 0.009,
+        "y_mm": -0.089672,
+        "width_mm": 0.008,
+        "direction_deg": 270.0,
+        "net": "GND_REF"
+      }
+    },
+    {
+      "name": "P3",
+      "kind": "edge",
+      "z0_ohm": 50.0,
+      "positive": {
+        "mode": "coordinate",
+        "layer": "TopMetal1",
+        "x_mm": -0.009,
+        "y_mm": 0.089672,
+        "width_mm": 0.008,
+        "direction_deg": 90.0,
+        "net": "P3"
+      },
+      "negative": {
+        "mode": "coordinate",
+        "layer": "Metal1",
+        "x_mm": -0.009,
+        "y_mm": 0.089672,
+        "width_mm": 0.008,
+        "direction_deg": 90.0,
+        "net": "GND_REF"
+      }
+    },
+    {
+      "name": "P4",
+      "kind": "edge",
+      "z0_ohm": 50.0,
+      "positive": {
+        "mode": "coordinate",
+        "layer": "TopMetal1",
+        "x_mm": 0.009,
+        "y_mm": 0.089672,
+        "width_mm": 0.008,
+        "direction_deg": 90.0,
+        "net": "P4"
+      },
+      "negative": {
+        "mode": "coordinate",
+        "layer": "Metal1",
+        "x_mm": 0.009,
+        "y_mm": 0.089672,
+        "width_mm": 0.008,
+        "direction_deg": 90.0,
+        "net": "GND_REF"
+      }
+    }
+  ]
+}

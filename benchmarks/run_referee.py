@@ -116,10 +116,35 @@ def build_gmsh_and_palace(
     span_y = max(y_max - y_min, 1e-3)
     span = max(span_x, span_y)
 
-    # Air box lateral padding: for edge-fed PCB microstrip/GCPW, keep ports flush or lightly padded.
+    # Detect clean single-conductor 2-port microstrip over PEC (ports flush on x_min and x_max
+    # propagating along -X / +X with ONLY ONE non-bottom conductor crossing the port plane!)
+    # Multi-conductor CPW/GCPW/4L transitions MUST use LumpedPorts so Mode 1 isn't a slotline mode.
+    bottom_is_pec_pre = stack.get("bottom_boundary") == "perfect_electric_conductor"
+    use_waveports = False
+    if bottom_is_pec_pre and len(scene["ports"]) == 2 and not scene.get("vias"):
+        p1, p2 = scene["ports"][0], scene["ports"][1]
+        x1 = p1["positive"]["center_nm"]["x"] * nm_to_u
+        x2 = p2["positive"]["center_nm"]["x"] * nm_to_u
+        c1 = math.cos(math.radians(float(p1["positive"].get("direction_deg", 0.0))))
+        c2 = math.cos(math.radians(float(p2["positive"].get("direction_deg", 0.0))))
+        non_bot_conds = [
+            c for c in scene["conductors"]
+            if next((cl["z_bottom_nm"] for cl in stack["conductors"] if cl["name"] == c["layer"]), 0) >= 0
+        ]
+        if (
+            len(non_bot_conds) == 1
+            and abs(x1 - x_min) <= 1.0e-4 * span
+            and abs(x2 - x_max) <= 1.0e-4 * span
+            and c1 < -0.9
+            and c2 > 0.9
+        ):
+            use_waveports = True
+
+    # Air box lateral padding: flush on X when using WavePorts; padded when using LumpedPorts.
     pad_x = 0.25 * span if is_ic else 0.15 * span
     pad_y = 0.40 * span if is_ic else 0.25 * span
-    bx0, bx1 = x_min - pad_x, x_max + pad_x
+    bx0 = x_min if use_waveports else (x_min - pad_x)
+    bx1 = x_max if use_waveports else (x_max + pad_x)
     by0, by1 = y_min - pad_y, y_max + pad_y
 
     # Clamp dielectric vertical extents so huge 5mm air layers don't bloat mesh unnecessarily
@@ -144,6 +169,16 @@ def build_gmsh_and_palace(
                 zb = air_bot_cap
         if zt - zb <= 1.0e-5 * span:
             continue
+        # Skip ultra-thin PCB solder mask films (< 2e-3 * span, e.g. 10 um on a 15 mm board) in
+        # tetrahedral FEM to prevent 1:1500 degenerate sliver tetrahedra in Gmsh/MFEM.
+        if not is_ic and "mask" in d["name"].lower() and (zt - zb) < 2.0e-3 * span:
+            continue
+        if slabs and abs(zb - slabs[-1]["zt"]) > 1.0e-6:
+            # Close any tiny skipped solder-mask gap by extending the air slab flush to dielectric top
+            if eps_r <= 1.001 and sigma == 0.0:
+                zb = slabs[-1]["zt"]
+            else:
+                slabs[-1]["zt"] = zb
         slabs.append({
             "name": d["name"],
             "zb": zb,
@@ -184,16 +219,17 @@ def build_gmsh_and_palace(
         "Mesh.Algorithm3D = 1;",
     ]
     # Mesh sizing: fine on conductors/ports, coarser in outer air
+    min_port_w = min(p["positive"]["width_nm"] * nm_to_u for p in scene["ports"])
     lc_fine = (span / 28.0) * mesh_scale
     lc_coarse = (span / 6.0) * mesh_scale
     if not is_ic:
         # Resolve PCB trace width and substrate height cleanly for quadratic FEM
-        min_port_w = min(p["positive"]["width_nm"] * nm_to_u for p in scene["ports"])
-        lc_fine = min(lc_fine, max(min_port_w * 0.50, 0.12) * mesh_scale)
-        lc_coarse = min(lc_coarse, 1.5 * mesh_scale)
+        lc_fine = min(lc_fine, max(min_port_w * 0.35, 0.10) * mesh_scale)
+        lc_coarse = min(lc_coarse, 1.2 * mesh_scale)
     else:
-        lc_fine = min(lc_fine, max(span / 24.0, 4.0) * mesh_scale)
-        lc_coarse = min(lc_coarse, max(span / 5.0, 30.0) * mesh_scale)
+        # Resolve IC trace widths and 4-6 um gaps cleanly on metal while keeping outer air coarse!
+        lc_fine = min(lc_fine, max(min_port_w * 0.55, 3.5) * mesh_scale)
+        lc_coarse = min(lc_coarse, max(span / 4.5, 35.0) * mesh_scale)
 
     geo.append(f"Mesh.CharacteristicLengthMin = {lc_fine * 0.4:.6g};")
     geo.append(f"Mesh.CharacteristicLengthMax = {lc_coarse:.6g};")
@@ -226,8 +262,14 @@ def build_gmsh_and_palace(
 
         def add_ring(ring: list[tuple[float, float]]) -> int:
             nonlocal pt_id, line_id, loop_id
-            pids = []
+            cleaned: list[tuple[float, float]] = []
             for x, y in ring:
+                if not cleaned or math.hypot(x - cleaned[-1][0], y - cleaned[-1][1]) > 1.0e-5 * span:
+                    cleaned.append((x, y))
+            if len(cleaned) > 1 and math.hypot(cleaned[0][0] - cleaned[-1][0], cleaned[0][1] - cleaned[-1][1]) <= 1.0e-5 * span:
+                cleaned.pop()
+            pids = []
+            for x, y in cleaned:
                 pt_id += 1
                 geo.append(f"Point({pt_id}) = {{{x:.6g}, {y:.6g}, {z_val:.6g}, {lc_fine:.6g}}};")
                 pids.append(pt_id)
@@ -251,11 +293,74 @@ def build_gmsh_and_palace(
 
     # (layer_z_sheet defined above)
 
+    def split_keyhole_ring(ring: list[tuple[float, float]]) -> list[list[tuple[float, float]]]:
+        """Decompose KiCad keyhole-slit rings into disjoint non-self-touching (outer, holes)."""
+        tol = 1.0e-5 * span
+
+        def same_pt(a: tuple[float, float], b: tuple[float, float]) -> bool:
+            return math.hypot(a[0] - b[0], a[1] - b[1]) <= tol
+
+        def clean(r: list[tuple[float, float]]) -> list[tuple[float, float]]:
+            out: list[tuple[float, float]] = []
+            for pt in r:
+                if not out or not same_pt(pt, out[-1]):
+                    out.append(pt)
+            while len(out) > 1 and same_pt(out[0], out[-1]):
+                out.pop()
+            return out
+
+        def ring_area(r: list[tuple[float, float]]) -> float:
+            if len(r) < 3:
+                return 0.0
+            s = 0.0
+            for k in range(len(r)):
+                x0, y0 = r[k]
+                x1, y1 = r[(k + 1) % len(r)]
+                s += x0 * y1 - x1 * y0
+            return 0.5 * abs(s)
+
+        acc: list[list[tuple[float, float]]] = []
+
+        def recurse(r: list[tuple[float, float]]) -> None:
+            v = clean(r)
+            m = len(v)
+            if m < 3:
+                return
+            for a in range(m):
+                a1 = (a + 1) % m
+                for b in range(a + 2, m):
+                    b1 = (b + 1) % m
+                    if b1 == a:
+                        continue
+                    if same_pt(v[a], v[b1]) and same_pt(v[a1], v[b]):
+                        r1 = v[: a + 1] + (v[b + 2 :] if b + 2 <= m else [])
+                        r2 = v[a + 1 : b]
+                        recurse(r1)
+                        recurse(r2)
+                        return
+            for a in range(m):
+                for b in range(a + 2, m):
+                    if same_pt(v[a], v[b]) and (m - (b - a)) >= 3 and (b - a) >= 3:
+                        recurse(v[:a] + v[b:])
+                        recurse(v[a:b])
+                        return
+            if ring_area(v) > 1.0e-12:
+                acc.append(v)
+
+        recurse(ring)
+        acc.sort(key=ring_area, reverse=True)
+        return acc
+
     for shape in scene["conductors"]:
         lname = shape["layer"]
         z_sheet = layer_z_sheet(lname)
-        outer = [(p["x"] * nm_to_u, p["y"] * nm_to_u) for p in shape["polygon"]["outer"]]
+        raw_outer = [(p["x"] * nm_to_u, p["y"] * nm_to_u) for p in shape["polygon"]["outer"]]
         holes = [[(p["x"] * nm_to_u, p["y"] * nm_to_u) for p in h] for h in shape["polygon"].get("holes", [])]
+        parts = split_keyhole_ring(raw_outer)
+        if not parts:
+            continue
+        outer = parts[0]
+        holes.extend(parts[1:])
         sid = add_planar_poly(outer, z_sheet, holes)
         cond_surfs_by_layer.setdefault(lname, []).append(sid)
         cond_meta.append((sid, lname, z_sheet))
@@ -294,9 +399,9 @@ def build_gmsh_and_palace(
             geo.append(f"Plane Surface({surf_id}) = {{{loop_id}}};")
             via_surfs.append(surf_id)
 
-    # 4. Create LumpedPort vertical (or delta-gap) sheets
+    # 4. Create LumpedPort vertical (or delta-gap) sheets (skipped when using WavePorts on s_xmin/s_xmax!)
     port_surfs: list[tuple[int, int, str, float, tuple[float, float, float, float, float, float]]] = []
-    for port in scene["ports"]:
+    for port in ([] if use_waveports else scene["ports"]):
         pidx = int(port["index"])
         z0_ohm = float(port.get("z0_ohm", 50.0))
         pos = port["positive"]
@@ -338,7 +443,7 @@ def build_gmsh_and_palace(
                     (px + 0.5 * pw * tx, py + 0.5 * pw * ty, zhi),
                     (px - 0.5 * pw * tx, py - 0.5 * pw * ty, zhi),
                 ]
-                direction = "+Z"
+                direction = "+Z" if z_sig >= z_neg else "-Z"
                 bbox = (
                     min(p[0] for p in pts3), max(p[0] for p in pts3),
                     min(p[1] for p in pts3), max(p[1] for p in pts3),
@@ -356,7 +461,7 @@ def build_gmsh_and_palace(
                 (px + 0.5 * pw * tx, py + 0.5 * pw * ty, zhi),
                 (px - 0.5 * pw * tx, py - 0.5 * pw * ty, zhi),
             ]
-            direction = "+Z"
+            direction = "+Z" if z_sig >= z_ref else "-Z"
             bbox = (
                 min(p[0] for p in pts3), max(p[0] for p in pts3),
                 min(p[1] for p in pts3), max(p[1] for p in pts3),
@@ -481,27 +586,42 @@ def build_gmsh_and_palace(
         f"{bx1 + eps_tol:.6g}, {by1 + eps_tol:.6g}, {z_bot_dom + eps_tol:.6g}}};"
     )
 
+    # Tag Port surfaces FIRST (attr 100 + port_index), then tag Absorbing / PEC outer walls.
+    port_attr_names: list[str] = []
     bottom_is_pec = stack.get("bottom_boundary") == "perfect_electric_conductor"
     abs_attr = 200
     pec_bot_attr = 201
-    if bottom_is_pec:
-        geo.append(f"Physical Surface({abs_attr}) = {{s_xmin[], s_xmax[], s_ymin[], s_ymax[], s_ztop[]}};")
-        geo.append(f"Physical Surface({pec_bot_attr}) = {{s_zbot[]}};")
+    if use_waveports:
+        geo.append("Physical Surface(101) = {s_xmin[]};")
+        geo.append("Physical Surface(102) = {s_xmax[]};")
+        if bottom_is_pec:
+            geo.append(f"Physical Surface({abs_attr}) = {{s_ymin[], s_ymax[], s_ztop[]}};")
+            geo.append(f"Physical Surface({pec_bot_attr}) = {{s_zbot[]}};")
+        else:
+            geo.append(f"Physical Surface({abs_attr}) = {{s_ymin[], s_ymax[], s_ztop[], s_zbot[]}};")
     else:
-        geo.append(f"Physical Surface({abs_attr}) = {{s_xmin[], s_xmax[], s_ymin[], s_ymax[], s_ztop[], s_zbot[]}};")
+        for pidx, _, _, _, (px0, px1, py0, py1, pz0, pz1) in port_surfs:
+            pattr = 100 + pidx
+            t = max(eps_tol, 1e-4)
+            geo.append(
+                f"s_port_{pidx}[] = Surface In BoundingBox {{"
+                f"{px0 - t:.6g}, {py0 - t:.6g}, {pz0 - t:.6g}, "
+                f"{px1 + t:.6g}, {py1 + t:.6g}, {pz1 + t:.6g}}};"
+            )
+            geo.append(f"Physical Surface({pattr}) = {{s_port_{pidx}[]}};")
+            port_attr_names.append(f"s_port_{pidx}[]")
 
-    # Tag LumpedPort surfaces (attr 100 + port_index)
-    port_attr_names: list[str] = []
-    for pidx, _, _, _, (px0, px1, py0, py1, pz0, pz1) in port_surfs:
-        pattr = 100 + pidx
-        t = max(eps_tol, 1e-4)
-        geo.append(
-            f"s_port_{pidx}[] = Surface In BoundingBox {{"
-            f"{px0 - t:.6g}, {py0 - t:.6g}, {pz0 - t:.6g}, "
-            f"{px1 + t:.6g}, {py1 + t:.6g}, {pz1 + t:.6g}}};"
-        )
-        geo.append(f"Physical Surface({pattr}) = {{s_port_{pidx}[]}};")
-        port_attr_names.append(f"s_port_{pidx}[]")
+        for pname in port_attr_names:
+            geo.append(f"s_xmin[] -= {{{pname}}};")
+            geo.append(f"s_xmax[] -= {{{pname}}};")
+            geo.append(f"s_ymin[] -= {{{pname}}};")
+            geo.append(f"s_ymax[] -= {{{pname}}};")
+
+        if bottom_is_pec:
+            geo.append(f"Physical Surface({abs_attr}) = {{s_xmin[], s_xmax[], s_ymin[], s_ymax[], s_ztop[]}};")
+            geo.append(f"Physical Surface({pec_bot_attr}) = {{s_zbot[]}};")
+        else:
+            geo.append(f"Physical Surface({abs_attr}) = {{s_xmin[], s_xmax[], s_ymin[], s_ymax[], s_ztop[], s_zbot[]}};")
 
     # Tag conductor surfaces per layer (attr 300 + layer_idx), guaranteeing strictly disjoint sets!
     cond_layers_present: list[tuple[int, dict]] = []
@@ -554,6 +674,7 @@ def build_gmsh_and_palace(
             geo.append(f"s_cond_{li}[] -= {{{prev_name}}};")
         geo.append(f"If (#s_cond_{li}[] > 0)")
         geo.append(f"  Physical Surface({cattr}) = {{s_cond_{li}[]}};")
+        geo.append(f"  Characteristic Length {{ PointsOf{{ Surface{{s_cond_{li}[]}}; }} }} = {lc_fine:.6g};")
         geo.append("EndIf")
         assigned_surf_lists.append(f"s_cond_{li}[]")
         cond_layers_present.append((cattr, cl))
@@ -618,36 +739,72 @@ def build_gmsh_and_palace(
     pec_attrs: list[int] = []
     if bottom_is_pec and pec_bot_attr in present_surfs:
         pec_attrs.append(pec_bot_attr)
-    if via_attr in present_surfs:
-        pec_attrs.append(via_attr)
-    if pec_attrs:
-        boundaries["PEC"] = {"Attributes": pec_attrs}
+
+    def effective_rough_sigma(cl: dict, freq_hz: float) -> float:
+        sigma = float(cl["sigma_s_per_m"])
+        rm = cl.get("roughness") or {"kind": "smooth"}
+        kind = rm.get("kind", "smooth")
+        if kind == "smooth" or freq_hz <= 0.0:
+            return sigma
+        mu0 = 4.0e-7 * math.pi
+        delta = math.sqrt(2.0 / (2.0 * math.pi * freq_hz * mu0 * sigma))
+        k_r = 1.0
+        if kind == "huray_snowball":
+            a = float(rm.get("snowball_radius_um", 0.5)) * 1.0e-6
+            sr = float(rm.get("surface_ratio", 1.5))
+            if a > 0.0 and sr > 0.0:
+                x = delta / a
+                denom = 1.0 + x + 0.5 * x * x
+                k_r = 1.0 + (3.0 / 2.0) * sr / denom
+        elif kind == "hammerstad":
+            rq = float(rm.get("rq_um", 0.5)) * 1.0e-6
+            if rq > 0.0:
+                k_r = 1.0 + (2.0 / math.pi) * math.atan(1.4 * (rq / delta) ** 2)
+        return sigma / (k_r * k_r)
 
     conductivities = []
     for cattr, cl in cond_layers_present:
         if cattr in present_surfs:
             conductivities.append({
                 "Attributes": [cattr],
-                "Conductivity": float(cl["sigma_s_per_m"]),
+                "Conductivity": effective_rough_sigma(cl, f_mid_hz),
                 # Palace Boundaries.Conductivity.Thickness is specified in mesh units (L0 meters).
                 "Thickness": float(cl["thickness_nm"]) * nm_to_u,
             })
+    if via_attr in present_surfs:
+        # Model IC vias with finite tungsten conductivity (or copper for PCB) so DC/RF resistance matches!
+        vias_cfg = stack.get("vias", [])
+        via_sigma = float(vias_cfg[-1]["sigma_s_per_m"]) if vias_cfg else 3.14e6
+        via_t_u = (0.5 * nm_to_u * 1000.0) if is_ic else (25.0 * nm_to_u * 1000.0)
+        conductivities.append({
+            "Attributes": [via_attr],
+            "Conductivity": via_sigma,
+            "Thickness": via_t_u,
+        })
+    if pec_attrs:
+        boundaries["PEC"] = {"Attributes": pec_attrs}
     if conductivities:
         boundaries["Conductivity"] = conductivities
 
-    lumped_ports = []
-    for pidx, _, direction, z0_ohm, _ in port_surfs:
-        pattr = 100 + pidx
-        if pattr not in present_surfs:
-            raise RuntimeError(f"Port {pidx} (surface attr {pattr}) disappeared during Gmsh fragmenting!")
-        lumped_ports.append({
-            "Index": pidx,
-            "Attributes": [pattr],
-            "R": z0_ohm,
-            "Excitation": pidx,
-            "Direction": direction,
-        })
-    boundaries["LumpedPort"] = lumped_ports
+    if use_waveports:
+        boundaries["WavePort"] = [
+            {"Index": 1, "Attributes": [101], "Mode": 1, "Excitation": 1},
+            {"Index": 2, "Attributes": [102], "Mode": 1, "Excitation": 2},
+        ]
+    else:
+        lumped_ports = []
+        for pidx, _, direction, z0_ohm, _ in port_surfs:
+            pattr = 100 + pidx
+            if pattr not in present_surfs:
+                raise RuntimeError(f"Port {pidx} (surface attr {pattr}) disappeared during Gmsh fragmenting!")
+            lumped_ports.append({
+                "Index": pidx,
+                "Attributes": [pattr],
+                "R": z0_ohm,
+                "Excitation": pidx,
+                "Direction": direction,
+            })
+        boundaries["LumpedPort"] = lumped_ports
 
     postpro_dir = work_dir / "postpro"
     cfg = {

@@ -391,20 +391,55 @@ def generate_ic_fixtures() -> None:
     L_M1, L_M5, L_MIM, L_TM1, L_TM2 = 8, 67, 36, 126, 134
     V_MIM, V_TV1, V_TV2 = 129, 125, 133
 
-    # 1. 1-turn octagonal spiral inductor on TopMetal2 (D_out=120 um, W=8 um)
+    def make_port_entry(name: str, pos_layer: str, x_nm: int, y_nm: int, w_nm: int,
+                        direction_deg: float, neg_layer: str = "Metal1") -> dict:
+        return {
+            "name": name,
+            "kind": "edge",
+            "z0_ohm": 50.0,
+            "positive": {
+                "mode": "coordinate",
+                "layer": pos_layer,
+                "x_mm": x_nm * 1e-6,
+                "y_mm": y_nm * 1e-6,
+                "width_mm": w_nm * 1e-6,
+                "direction_deg": direction_deg,
+                "net": name,
+            },
+            "negative": {
+                "mode": "coordinate",
+                "layer": neg_layer,
+                "x_mm": x_nm * 1e-6,
+                "y_mm": y_nm * 1e-6,
+                "width_mm": w_nm * 1e-6,
+                "direction_deg": direction_deg,
+                "net": "GND_REF",
+            },
+        }
+
+    # 1. 1-turn octagonal spiral inductor on TopMetal2 (D_out=120 um, W=8 um) + Metal1 GSG ref bar
     segs1 = octagonal_ring_segments(60000.0, 8000.0, gap_bottom_nm=16000.0)
     y_bot1 = int(round(-60000.0 * math.sin(math.radians(67.5))))
+    y_p1 = y_bot1 - 30000
     polys1 = [(L_TM2, 0, s) for s in segs1]
-    polys1.append((L_TM2, 0, rect_pts(-12000, y_bot1 - 30000, -4000, y_bot1)))
-    polys1.append((L_TM2, 0, rect_pts(4000, y_bot1 - 30000, 12000, y_bot1)))
+    polys1.append((L_TM2, 0, rect_pts(-12000, y_p1, -4000, y_bot1)))
+    polys1.append((L_TM2, 0, rect_pts(4000, y_p1, 12000, y_bot1)))
+    polys1.append((L_M1, 0, rect_pts(-24000, y_p1 - 6000, 24000, y_p1 + 6000)))
     texts1 = [
-        (L_TM2, 1, -8000, y_bot1 - 30000, "P1"),
-        (L_TM2, 1, 8000, y_bot1 - 30000, "P2"),
+        (L_TM2, 1, -8000, y_p1, "P1"),
+        (L_TM2, 1, 8000, y_p1, "P2"),
     ]
     write_gds(d / "ihp_ind_1turn_oct.gds", "ihp_ind_1turn_oct", polys1, texts1)
+    write_json(d / "ihp_ind_1turn_oct.ports.json", {
+        "schema": "rustemx.ports.v1",
+        "ports": [
+            make_port_entry("P1", "TopMetal2", -8000, y_p1, 8000, 270.0),
+            make_port_entry("P2", "TopMetal2", 8000, y_p1, 8000, 270.0),
+        ],
+    })
 
-    # 2. 3-turn octagonal spiral inductor on TopMetal2 + TopMetal1 underpass + TopVia2 array
-    def build_3turn_polys() -> tuple[list[tuple[int, int, list[tuple[int, int]]]], list[tuple[int, int, int, int, str]]]:
+    # 2. 3-turn octagonal spiral inductor on TopMetal2 + TopMetal1 underpass + TopVia2 + Metal1 GSG bar
+    def build_3turn_polys() -> tuple[list[tuple[int, int, list[tuple[int, int]]]], list[tuple[int, int, int, int, str]], dict]:
         w, sp = 6000.0, 6000.0
         pitch = w + sp
         n_turns = 3
@@ -423,75 +458,99 @@ def generate_ic_fixtures() -> None:
             for j in range(7):
                 polys.append((L_TM2, 0, thick_segment_poly(v[j][0], v[j][1], v[j + 1][0], v[j + 1][1], w)))
             if k < n_turns - 1:
-                # Smooth diagonal transition from bottom-left of turn k to bottom-right of turn k+1
                 vn = ring_verts[k + 1]
                 polys.append((L_TM2, 0, thick_segment_poly(v[7][0], v[7][1], vn[0][0], vn[0][1], w)))
-        # Inner tap at bottom-left of innermost turn (v_in[7]) -> TopVia2 -> TopMetal1 underpass -> P2
         x_in, y_in = ring_verts[-1][7]
         x_out_r, y_out = ring_verts[0][0]
         x_p1 = int(round(x_out_r))
         x_p2 = int(round(x_in))
         y_port = int(round(y_out - 35000.0))
-        # Outer lead P1 on TopMetal2
         polys.append((L_TM2, 0, rect_pts(x_p1 - 3000, y_port, x_p1 + 3000, int(round(y_out)))))
-        # Underpass on TopMetal1 going straight down from inner tap to P2
         polys.append((L_TM1, 0, rect_pts(x_p2 - 3000, y_port, x_p2 + 3000, int(round(y_in)) + 3000)))
-        # TopVia2 contact connecting inner tap (TopMetal2) to underpass (TopMetal1)
         polys.append((V_TV2, 0, rect_pts(x_p2 - 2000, int(round(y_in)) - 2000, x_p2 + 2000, int(round(y_in)) + 2000)))
+        # On-wafer Metal1 GSG local ground bar directly under P1 & P2 probe launch
+        polys.append((L_M1, 0, rect_pts(min(x_p1, x_p2) - 16000, y_port - 6000, max(x_p1, x_p2) + 16000, y_port + 6000)))
         texts = [
             (L_TM2, 1, x_p1, y_port, "P1"),
             (L_TM1, 1, x_p2, y_port, "P2"),
         ]
-        return polys, texts
+        pmap = {
+            "schema": "rustemx.ports.v1",
+            "ports": [
+                make_port_entry("P1", "TopMetal2", x_p1, y_port, 6000, 270.0),
+                make_port_entry("P2", "TopMetal1", x_p2, y_port, 6000, 270.0),
+            ],
+        }
+        return polys, texts, pmap
 
-    p3, t3 = build_3turn_polys()
+    p3, t3, pm3 = build_3turn_polys()
     write_gds(d / "ihp_ind_3turn_oct.gds", "ihp_ind_3turn_oct", p3, t3)
+    write_json(d / "ihp_ind_3turn_oct.ports.json", pm3)
 
     # 3. 3-turn spiral inductor WITH Metal1 Patterned Ground Shield (PGS)
     p3_pgs = list(p3)
-    # Radial slotted Metal1 PGS fingers underneath (breaks eddy current loops while shielding E-field!)
     for y_slot in range(-80000, 85000, 16000):
         p3_pgs.append((L_M1, 0, rect_pts(-95000, y_slot - 3000, -6000, y_slot + 3000)))
         p3_pgs.append((L_M1, 0, rect_pts(6000, y_slot - 3000, 95000, y_slot + 3000)))
-    # Spine bus on outer edges tying PGS fingers to GND
     p3_pgs.append((L_M1, 0, rect_pts(-98000, -85000, -92000, 85000)))
     p3_pgs.append((L_M1, 0, rect_pts(92000, -85000, 98000, 85000)))
     write_gds(d / "ihp_ind_3turn_pgs.gds", "ihp_ind_3turn_pgs", p3_pgs, t3)
+    write_json(d / "ihp_ind_3turn_pgs.ports.json", pm3)
 
-    # 4. 1:1 Stacked RF Transformer / Balun (TopMetal2 primary + TopMetal1 secondary)
+    # 4. 1:1 Stacked RF Transformer / Balun (TopMetal2 primary + TopMetal1 secondary) + Metal1 GSG bars
     polys_xf = []
     for s in octagonal_ring_segments(70000.0, 8000.0, gap_bottom_nm=18000.0):
         polys_xf.append((L_TM2, 0, s))
     for s in octagonal_ring_segments(70000.0, 8000.0, gap_bottom_nm=18000.0):
-        # Secondary rotated 180 deg (ports on top)
         polys_xf.append((L_TM1, 0, [(-x, -y) for x, y in s]))
     yb = int(round(-70000.0 * math.sin(math.radians(67.5))))
     yt = -yb
-    polys_xf.append((L_TM2, 0, rect_pts(-13000, yb - 25000, -5000, yb)))
-    polys_xf.append((L_TM2, 0, rect_pts(5000, yb - 25000, 13000, yb)))
-    polys_xf.append((L_TM1, 0, rect_pts(-13000, yt, -5000, yt + 25000)))
-    polys_xf.append((L_TM1, 0, rect_pts(5000, yt, 13000, yt + 25000)))
+    yp_bot = yb - 25000
+    yp_top = yt + 25000
+    polys_xf.append((L_TM2, 0, rect_pts(-13000, yp_bot, -5000, yb)))
+    polys_xf.append((L_TM2, 0, rect_pts(5000, yp_bot, 13000, yb)))
+    polys_xf.append((L_TM1, 0, rect_pts(-13000, yt, -5000, yp_top)))
+    polys_xf.append((L_TM1, 0, rect_pts(5000, yt, 13000, yp_top)))
+    polys_xf.append((L_M1, 0, rect_pts(-24000, yp_bot - 6000, 24000, yp_bot + 6000)))
+    polys_xf.append((L_M1, 0, rect_pts(-24000, yp_top - 6000, 24000, yp_top + 6000)))
     texts_xf = [
-        (L_TM2, 1, -9000, yb - 25000, "P1"),
-        (L_TM2, 1, 9000, yb - 25000, "P2"),
-        (L_TM1, 1, -9000, yt + 25000, "P3"),
-        (L_TM1, 1, 9000, yt + 25000, "P4"),
+        (L_TM2, 1, -9000, yp_bot, "P1"),
+        (L_TM2, 1, 9000, yp_bot, "P2"),
+        (L_TM1, 1, -9000, yp_top, "P3"),
+        (L_TM1, 1, 9000, yp_top, "P4"),
     ]
     write_gds(d / "ihp_xfmr_1to1_balun.gds", "ihp_xfmr_1to1_balun", polys_xf, texts_xf)
+    write_json(d / "ihp_xfmr_1to1_balun.ports.json", {
+        "schema": "rustemx.ports.v1",
+        "ports": [
+            make_port_entry("P1", "TopMetal2", -9000, yp_bot, 8000, 270.0),
+            make_port_entry("P2", "TopMetal2", 9000, yp_bot, 8000, 270.0),
+            make_port_entry("P3", "TopMetal1", -9000, yp_top, 8000, 90.0),
+            make_port_entry("P4", "TopMetal1", 9000, yp_top, 8000, 90.0),
+        ],
+    })
 
-    # 5. 50 Ohm TopMetal2 CPW line (L=400 um, W=12 um, G=6 um, side GND strips)
+    # 5. 50 Ohm TopMetal2 CPW line (L=400 um, W=12 um, G=6 um, side GND strips + Metal1 ground straps)
     polys_cpw = [
         (L_TM2, 0, rect_pts(0, -6000, 400000, 6000)),        # Signal
         (L_TM2, 0, rect_pts(0, 12000, 400000, 52000)),       # +Y GND
         (L_TM2, 0, rect_pts(0, -52000, 400000, -12000)),     # -Y GND
+        (L_M1, 0, rect_pts(0, -52000, 400000, 52000)),       # Metal1 grounded microstrip/GCPW reference
     ]
     texts_cpw = [
         (L_TM2, 1, 0, 0, "P1"),
         (L_TM2, 1, 400000, 0, "P2"),
     ]
     write_gds(d / "ihp_cpw_50ohm_tm2.gds", "ihp_cpw_50ohm_tm2", polys_cpw, texts_cpw)
+    write_json(d / "ihp_cpw_50ohm_tm2.ports.json", {
+        "schema": "rustemx.ports.v1",
+        "ports": [
+            make_port_entry("P1", "TopMetal2", 0, 0, 12000, 180.0),
+            make_port_entry("P2", "TopMetal2", 400000, 0, 12000, 0.0),
+        ],
+    })
 
-    # 6. RF MIM capacitor (20x20 um^2 MIM over Metal5 + TopMetal1 feed + Vmim/TopVia1)
+    # 6. RF MIM capacitor (20x20 um^2 MIM over Metal5 + TopMetal1 feed + Vmim/TopVia1 + Metal1 GSG ref)
     polys_mim = [
         (L_M5, 0, rect_pts(-12000, -12000, 26000, 12000)),
         (L_MIM, 0, rect_pts(-10000, -10000, 10000, 10000)),
@@ -499,12 +558,20 @@ def generate_ic_fixtures() -> None:
         (V_MIM, 0, rect_pts(-2000, -2000, 2000, 2000)),
         (V_TV1, 0, rect_pts(18000, -2000, 22000, 2000)),
         (L_TM1, 0, rect_pts(16000, -8000, 30000, 8000)),
+        (L_M1, 0, rect_pts(-32000, -16000, 36000, 16000)),
     ]
     texts_mim = [
         (L_TM1, 1, -26000, 0, "P1"),
         (L_TM1, 1, 30000, 0, "P2"),
     ]
     write_gds(d / "ihp_rfcmim_cap.gds", "ihp_rfcmim_cap", polys_mim, texts_mim)
+    write_json(d / "ihp_rfcmim_cap.ports.json", {
+        "schema": "rustemx.ports.v1",
+        "ports": [
+            make_port_entry("P1", "TopMetal1", -26000, 0, 16000, 180.0),
+            make_port_entry("P2", "TopMetal1", 30000, 0, 16000, 0.0),
+        ],
+    })
 
     # 7. 3D Bondwire arch landing on TopMetal2 pad
     ihp = make_ihp_stackup()

@@ -20,7 +20,11 @@ use rustemx_network::{
     TouchstoneFormat, VectorFitConfig, cascade_2port_chain, read_touchstone_file,
     vector_fit_network, verify_physical_invariants, write_touchstone_file,
 };
-use rustemx_solver::ExecutionDeviceInfo;
+use rustemx_solver::{
+    AdjointParamSpec, ExecutionDeviceInfo, FdVerificationEntry, FrequencySweep,
+    ParamGradientReport, SolveConfig, SolverTier, build_mpie_model, build_peec_model, solve_peec,
+    solve_scene, solve_with_adjoint, verify_adjoint_vs_fd,
+};
 use rustemx_stack::{Stackup, preset_stackup};
 use serde::Serialize;
 
@@ -80,6 +84,24 @@ enum OutputFormat {
     #[default]
     Text,
     Json,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+enum CliTier {
+    #[default]
+    Auto,
+    Peec,
+    FullWave,
+}
+
+impl From<CliTier> for SolverTier {
+    fn from(value: CliTier) -> Self {
+        match value {
+            CliTier::Auto => Self::Auto,
+            CliTier::Peec => Self::Peec,
+            CliTier::FullWave => Self::FullWave,
+        }
+    }
 }
 
 #[derive(Debug, Parser)]
@@ -193,6 +215,118 @@ enum Commands {
         out: PathBuf,
     },
 
+    /// Extract broadband N-port S-parameters (`.sNp`), optional SPICE macromodel, and overlays.
+    Solve {
+        /// Input `.gds`, `.gds.gz`, `.kicad_pcb`, or `.scene.json` file.
+        input: PathBuf,
+        /// Stackup preset name (`ihp-sg13g2`, `ro4350b-2l`, ...) or path to custom stackup JSON.
+        #[arg(long)]
+        stackup: Option<String>,
+        /// Optional GDS top cell name.
+        #[arg(long)]
+        top_cell: Option<String>,
+        /// Optional external port map JSON (`rustemx.ports.v1`).
+        #[arg(long)]
+        ports: Option<PathBuf>,
+        /// Optional ROI halo in micrometers around ports/signal nets.
+        #[arg(long)]
+        roi_halo_um: Option<f64>,
+        /// Solver tier (`peec`, `full-wave`, or `auto`).
+        #[arg(long, value_enum, default_value_t = CliTier::Auto)]
+        tier: CliTier,
+        /// Start frequency in GHz.
+        #[arg(long, default_value_t = 1.0)]
+        f_start_ghz: f64,
+        /// Stop frequency in GHz.
+        #[arg(long, default_value_t = 30.0)]
+        f_stop_ghz: f64,
+        /// Number of frequency sweep points.
+        #[arg(long, default_value_t = 30)]
+        points: usize,
+        /// Enable Adaptive Frequency Sampling (AFS) rational sweep acceleration.
+        #[arg(long)]
+        afs: bool,
+        /// Optional target mesh edge/segment length in micrometers.
+        #[arg(long)]
+        max_edge_um: Option<f64>,
+        /// Minimum dense matrix dimension before offloading to Apple Metal GPU (`default: 768`).
+        #[arg(long, default_value_t = 768)]
+        gpu_crossover: usize,
+        /// Output Touchstone `.sNp` file path.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Emit Touchstone v2.0 header.
+        #[arg(long)]
+        v2: bool,
+        /// Optional output path to write a `rustlayout.overlay.v1` current-density JSON heatmap.
+        #[arg(long)]
+        out_overlay: Option<PathBuf>,
+        /// Optional output path to write a strictly passive Vector-Fitted SPICE `.subckt`.
+        #[arg(long)]
+        out_spice: Option<PathBuf>,
+        /// Maximum allowed unknowns (resource cap).
+        #[arg(long, default_value_t = 100_000)]
+        max_unknowns: usize,
+    },
+
+    /// Export a `rustlayout.overlay.v1` current-density heatmap overlay for an input layout.
+    Overlay {
+        /// Input `.gds`, `.gds.gz`, `.kicad_pcb`, or `.scene.json` file.
+        input: PathBuf,
+        /// Stackup preset name or path to custom stackup JSON.
+        #[arg(long)]
+        stackup: Option<String>,
+        /// Optional external port map JSON (`rustemx.ports.v1`).
+        #[arg(long)]
+        ports: Option<PathBuf>,
+        /// Excitation frequency in GHz for the current-density snapshot.
+        #[arg(long, default_value_t = 10.0)]
+        freq_ghz: f64,
+        /// Output `rustlayout.overlay.v1` JSON path.
+        #[arg(long)]
+        out: PathBuf,
+    },
+
+    /// Compute analytical reciprocal adjoint sensitivities (`dS/dp`, `dL/dp`, `dQ/dp`, `dSRF/dp`,
+    /// `dZ0/dp`, `dLoss/dp`) with zero extra matrix factorizations and optional `--verify-fd`.
+    Adjoint {
+        /// Input `.gds`, `.gds.gz`, `.kicad_pcb`, or `.scene.json` file.
+        input: PathBuf,
+        /// Parameter specification JSON file (`rustemx.params.v1`).
+        #[arg(long)]
+        params: PathBuf,
+        /// Stackup preset name or path to custom stackup JSON.
+        #[arg(long)]
+        stackup: Option<String>,
+        /// Optional external port map JSON (`rustemx.ports.v1`).
+        #[arg(long)]
+        ports: Option<PathBuf>,
+        /// Optional ROI halo in micrometers around ports/signal nets.
+        #[arg(long)]
+        roi_halo_um: Option<f64>,
+        /// Solver tier (`peec`, `full-wave`, or `auto`).
+        #[arg(long, value_enum, default_value_t = CliTier::FullWave)]
+        tier: CliTier,
+        /// Start frequency in GHz.
+        #[arg(long, default_value_t = 1.0)]
+        f_start_ghz: f64,
+        /// Stop frequency in GHz.
+        #[arg(long, default_value_t = 30.0)]
+        f_stop_ghz: f64,
+        /// Number of frequency sweep points.
+        #[arg(long, default_value_t = 5)]
+        points: usize,
+        /// Optional output JSON file path for gradient tensor.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Cross-check every adjoint gradient against an independent central finite-difference oracle.
+        #[arg(long)]
+        verify_fd: bool,
+        /// Relative error tolerance for `--verify-fd`.
+        #[arg(long, default_value_t = 1.0e-5)]
+        fd_tol: f64,
+    },
+
     /// Verify physical invariants (Reciprocity, Passivity, Causality) of a Touchstone `.sNp` file.
     Verify {
         /// Input Touchstone `.sNp` file.
@@ -257,6 +391,55 @@ struct FitPayload {
 }
 
 #[derive(Debug, Serialize)]
+struct AdjointPayload {
+    scene_name: String,
+    tier: String,
+    num_ports: usize,
+    num_frequencies: usize,
+    num_parameters: usize,
+    num_nodes: usize,
+    num_branches: usize,
+    forward_wall_ms: Option<f64>,
+    adjoint_wall_ms: Option<f64>,
+    overhead_pct: Option<f64>,
+    out_path: Option<String>,
+    gradients: Vec<ParamGradientReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fd_verification: Option<Vec<FdVerificationEntry>>,
+}
+
+#[derive(Debug, Serialize)]
+struct SolvePayload {
+    scene_name: String,
+    tier: String,
+    num_ports: usize,
+    num_frequencies: usize,
+    actual_freq_solves: usize,
+    afs_used: bool,
+    iterative_pfft_used: bool,
+    num_nodes: usize,
+    num_branches: usize,
+    out_touchstone: Option<String>,
+    out_overlay: Option<String>,
+    out_spice: Option<String>,
+    invariants: rustemx_network::PhysicalInvariantReport,
+    l_low_freq_nh: Option<f64>,
+    r_low_freq_ohm: Option<f64>,
+    q_peak: Option<f64>,
+    q_peak_freq_ghz: Option<f64>,
+    srf_ghz: Option<f64>,
+}
+
+#[derive(Debug, Serialize)]
+struct OverlayPayload {
+    scene_name: String,
+    freq_ghz: f64,
+    tiles: usize,
+    markers: usize,
+    out_path: String,
+}
+
+#[derive(Debug, Serialize)]
 struct KicadEditPayload {
     edits_applied: usize,
     bytes_before: usize,
@@ -306,7 +489,17 @@ fn load_scene_input(
         import_kicad_pcb(input, &opts, limits).map_err(|e| (e.code().to_owned(), e.to_string()))
     } else if name.ends_with(".gds") || name.ends_with(".gds.gz") || name.ends_with(".oas") {
         let stackup = load_stackup_arg(stackup_arg.unwrap_or("ihp-sg13g2"))?;
-        import_gds_scene(input, top_cell, stackup, None, limits)
+        let explicit_ports = match ports_path {
+            Some(p) => {
+                let pm = PortMap::load_json(p).map_err(|e| (e.code().to_owned(), e.to_string()))?;
+                Some(
+                    pm.to_coordinate_ports()
+                        .map_err(|e| (e.code().to_owned(), e.to_string()))?,
+                )
+            }
+            None => None,
+        };
+        import_gds_scene(input, top_cell, stackup, explicit_ports, limits)
             .map_err(|e| (e.code().to_owned(), e.to_string()))
     } else {
         Scene::load_json(input, limits).map_err(|e| ("EMX_SCENE_ERROR".into(), e.to_string()))
@@ -636,6 +829,564 @@ fn main() -> ExitCode {
                     &msg,
                     ExitCode::from(2),
                 ),
+            }
+        }
+        Commands::Solve {
+            input,
+            stackup,
+            top_cell,
+            ports,
+            roi_halo_um,
+            tier,
+            f_start_ghz,
+            f_stop_ghz,
+            points,
+            afs,
+            max_edge_um,
+            gpu_crossover,
+            out,
+            v2,
+            out_overlay,
+            out_spice,
+            max_unknowns,
+        } => {
+            let limits = ResourceLimits {
+                max_unknowns,
+                ..ResourceLimits::default()
+            };
+            let mut scene = match load_scene_input(
+                &input,
+                stackup.as_deref(),
+                top_cell.as_deref(),
+                ports.as_deref(),
+                &limits,
+            ) {
+                Ok(s) => s,
+                Err((code, msg)) => {
+                    return fail_with(
+                        cli.format,
+                        "solve",
+                        device_choice,
+                        cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3),
+                        &code,
+                        &msg,
+                        ExitCode::from(2),
+                    );
+                }
+            };
+            if let Some(halo_um) = roi_halo_um {
+                let halo_nm = (halo_um * 1000.0).round() as i64;
+                scene = crop_scene_to_roi(&scene, &[], halo_nm);
+            }
+            let mesh_cfg = MeshConfig {
+                max_edge_m: max_edge_um.map_or(0.0, |u| u * 1.0e-6),
+                ..MeshConfig::default()
+            };
+            let solve_cfg = SolveConfig {
+                tier: tier.into(),
+                sweep: FrequencySweep {
+                    f_start_hz: f_start_ghz * 1.0e9,
+                    f_stop_hz: f_stop_ghz * 1.0e9,
+                    num_points: points,
+                    adaptive_afs: afs,
+                },
+                mesh: mesh_cfg,
+                limits,
+                gpu_crossover_n: gpu_crossover,
+                ..SolveConfig::default()
+            };
+            let solve_out = match solve_scene(&scene, &solve_cfg, device_choice) {
+                Ok(o) => o,
+                Err(e) => {
+                    return fail_with(
+                        cli.format,
+                        "solve",
+                        device_choice,
+                        cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3),
+                        e.code(),
+                        &e.to_string(),
+                        ExitCode::from(2),
+                    );
+                }
+            };
+            let inv = match verify_physical_invariants(&solve_out.network) {
+                Ok(r) => r,
+                Err(e) => {
+                    return fail_with(
+                        cli.format,
+                        "solve",
+                        device_choice,
+                        cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3),
+                        "EMX_VERIFY_ERROR",
+                        &e.to_string(),
+                        ExitCode::from(2),
+                    );
+                }
+            };
+            let out_touchstone = if let Some(out_path) = &out {
+                if let Err(e) =
+                    write_touchstone_file(out_path, &solve_out.network, TouchstoneFormat::Ri, v2)
+                {
+                    return fail_with(
+                        cli.format,
+                        "solve",
+                        device_choice,
+                        cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3),
+                        "EMX_TOUCHSTONE_WRITE",
+                        &e.to_string(),
+                        ExitCode::from(2),
+                    );
+                }
+                Some(out_path.display().to_string())
+            } else {
+                None
+            };
+            let out_overlay_str = if let Some(ov_path) = &out_overlay {
+                let model = match solve_out.resolved_tier {
+                    SolverTier::Peec => build_peec_model(&scene, &solve_cfg),
+                    SolverTier::FullWave | SolverTier::Auto => build_mpie_model(&scene, &solve_cfg),
+                };
+                let model = match model {
+                    Ok(m) => m,
+                    Err(e) => {
+                        return fail_with(
+                            cli.format,
+                            "solve",
+                            device_choice,
+                            cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3),
+                            e.code(),
+                            &e.to_string(),
+                            ExitCode::from(2),
+                        );
+                    }
+                };
+                let ov = model.build_current_overlay(
+                    format!(
+                        "{} current density @ {:.2} GHz",
+                        scene.name,
+                        solve_out.sample_freq_hz * 1.0e-9
+                    ),
+                    &solve_out.sample_branch_currents,
+                );
+                if let Err(e) = ov.write_json(ov_path) {
+                    return fail_with(
+                        cli.format,
+                        "solve",
+                        device_choice,
+                        cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3),
+                        "EMX_OVERLAY_WRITE",
+                        &e.to_string(),
+                        ExitCode::from(2),
+                    );
+                }
+                Some(ov_path.display().to_string())
+            } else {
+                None
+            };
+            let out_spice_str = if let Some(sp_path) = &out_spice {
+                let vf_cfg = VectorFitConfig::default();
+                let vf = match vector_fit_network(&solve_out.network, &vf_cfg) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return fail_with(
+                            cli.format,
+                            "solve",
+                            device_choice,
+                            cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3),
+                            "EMX_VF_ERROR",
+                            &e.to_string(),
+                            ExitCode::from(2),
+                        );
+                    }
+                };
+                let sp_text = match vf.to_spice_subckt(&scene.name) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        return fail_with(
+                            cli.format,
+                            "solve",
+                            device_choice,
+                            cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3),
+                            "EMX_SPICE_WRITE",
+                            &e.to_string(),
+                            ExitCode::from(2),
+                        );
+                    }
+                };
+                if let Err(e) = fs::write(sp_path, sp_text) {
+                    return fail_with(
+                        cli.format,
+                        "solve",
+                        device_choice,
+                        cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3),
+                        "EMX_SPICE_WRITE",
+                        &e.to_string(),
+                        ExitCode::from(2),
+                    );
+                }
+                Some(sp_path.display().to_string())
+            } else {
+                None
+            };
+
+            let metrics = solve_out.network.extract_passive_metrics().ok();
+            let l_low = metrics
+                .as_ref()
+                .and_then(|m| m.points.first().map(|p| p.l_nh));
+            let r_low = metrics
+                .as_ref()
+                .and_then(|m| m.points.first().map(|p| p.r_eff_ohm));
+            let q_peak = metrics.as_ref().and_then(|m| m.q_peak);
+            let q_peak_freq_ghz = metrics
+                .as_ref()
+                .and_then(|m| m.q_peak_freq_hz.map(|f| f * 1.0e-9));
+            let srf_ghz = metrics.as_ref().and_then(|m| m.srf_hz.map(|f| f * 1.0e-9));
+
+            let wall_ms = cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3);
+            let ok = inv.passed;
+            let tier_str = match solve_out.resolved_tier {
+                SolverTier::Peec => "peec",
+                SolverTier::FullWave | SolverTier::Auto => "full_wave",
+            };
+            let payload = SolvePayload {
+                scene_name: scene.name.clone(),
+                tier: tier_str.into(),
+                num_ports: solve_out.network.num_ports,
+                num_frequencies: solve_out.network.frequencies_hz.len(),
+                actual_freq_solves: solve_out.actual_freq_solves,
+                afs_used: solve_out.afs_used,
+                iterative_pfft_used: solve_out.iterative_pfft_used,
+                num_nodes: solve_out.num_nodes,
+                num_branches: solve_out.num_branches,
+                out_touchstone,
+                out_overlay: out_overlay_str,
+                out_spice: out_spice_str,
+                invariants: inv.clone(),
+                l_low_freq_nh: l_low,
+                r_low_freq_ohm: r_low,
+                q_peak,
+                q_peak_freq_ghz,
+                srf_ghz,
+            };
+            if cli.format == OutputFormat::Json {
+                emit_json(&Envelope {
+                    schema: "rusteda.v1",
+                    ok,
+                    status: if ok { "pass" } else { "fail" },
+                    command: "solve",
+                    device: solve_out.device_info,
+                    wall_ms,
+                    payload: Some(payload),
+                    diagnostic: None,
+                });
+            } else if !cli.quiet {
+                println!(
+                    "solve {} [peec]: {} ports, {} freqs, {} nodes, {} branches | passive={} (sv={:.6}) recip={:.2e} | L0={:?} nH, Q_peak={:?}, SRF={:?} GHz",
+                    payload.scene_name,
+                    payload.num_ports,
+                    payload.num_frequencies,
+                    payload.num_nodes,
+                    payload.num_branches,
+                    inv.passive,
+                    inv.max_singular_value,
+                    inv.max_reciprocity_error,
+                    payload.l_low_freq_nh,
+                    payload.q_peak,
+                    payload.srf_ghz,
+                );
+            }
+            if ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        Commands::Overlay {
+            input,
+            stackup,
+            ports,
+            freq_ghz,
+            out,
+        } => {
+            let limits = ResourceLimits::default();
+            let scene =
+                match load_scene_input(&input, stackup.as_deref(), None, ports.as_deref(), &limits)
+                {
+                    Ok(s) => s,
+                    Err((code, msg)) => {
+                        return fail_with(
+                            cli.format,
+                            "overlay",
+                            device_choice,
+                            cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3),
+                            &code,
+                            &msg,
+                            ExitCode::from(2),
+                        );
+                    }
+                };
+            let solve_cfg = SolveConfig {
+                tier: SolverTier::Peec,
+                sweep: FrequencySweep {
+                    f_start_hz: freq_ghz * 1.0e9,
+                    f_stop_hz: freq_ghz * 1.0e9,
+                    num_points: 1,
+                    adaptive_afs: false,
+                },
+                ..SolveConfig::default()
+            };
+            let solve_out = match solve_peec(&scene, &solve_cfg, device_choice) {
+                Ok(o) => o,
+                Err(e) => {
+                    return fail_with(
+                        cli.format,
+                        "overlay",
+                        device_choice,
+                        cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3),
+                        e.code(),
+                        &e.to_string(),
+                        ExitCode::from(2),
+                    );
+                }
+            };
+            let model = match build_peec_model(&scene, &solve_cfg) {
+                Ok(m) => m,
+                Err(e) => {
+                    return fail_with(
+                        cli.format,
+                        "overlay",
+                        device_choice,
+                        cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3),
+                        e.code(),
+                        &e.to_string(),
+                        ExitCode::from(2),
+                    );
+                }
+            };
+            let ov = model.build_current_overlay(
+                format!("{} current density @ {freq_ghz:.2} GHz", scene.name),
+                &solve_out.sample_branch_currents,
+            );
+            let n_tiles = ov.heatmap.as_ref().map_or(0, |h| h.tiles.len());
+            let n_markers = ov.markers.len();
+            if let Err(e) = ov.write_json(&out) {
+                return fail_with(
+                    cli.format,
+                    "overlay",
+                    device_choice,
+                    cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3),
+                    "EMX_OVERLAY_WRITE",
+                    &e.to_string(),
+                    ExitCode::from(2),
+                );
+            }
+            let wall_ms = cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3);
+            let payload = OverlayPayload {
+                scene_name: scene.name,
+                freq_ghz,
+                tiles: n_tiles,
+                markers: n_markers,
+                out_path: out.display().to_string(),
+            };
+            if cli.format == OutputFormat::Json {
+                emit_json(&Envelope {
+                    schema: "rusteda.v1",
+                    ok: true,
+                    status: "ok",
+                    command: "overlay",
+                    device: solve_out.device_info,
+                    wall_ms,
+                    payload: Some(payload),
+                    diagnostic: None,
+                });
+            } else if !cli.quiet {
+                println!(
+                    "overlay {} @ {freq_ghz:.2} GHz: {} tiles, {} markers -> {}",
+                    payload.scene_name, payload.tiles, payload.markers, payload.out_path
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Commands::Adjoint {
+            input,
+            params,
+            stackup,
+            ports,
+            roi_halo_um,
+            tier,
+            f_start_ghz,
+            f_stop_ghz,
+            points,
+            out,
+            verify_fd,
+            fd_tol,
+        } => {
+            let limits = ResourceLimits::default();
+            let mut scene =
+                match load_scene_input(&input, stackup.as_deref(), None, ports.as_deref(), &limits)
+                {
+                    Ok(s) => s,
+                    Err((code, msg)) => {
+                        return fail_with(
+                            cli.format,
+                            "adjoint",
+                            device_choice,
+                            cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3),
+                            &code,
+                            &msg,
+                            ExitCode::from(2),
+                        );
+                    }
+                };
+            if let Some(halo_um) = roi_halo_um {
+                let halo_nm = (halo_um * 1_000.0).round() as i64;
+                scene = crop_scene_to_roi(&scene, &[], halo_nm);
+            }
+            let spec_text = match fs::read_to_string(&params) {
+                Ok(t) => t,
+                Err(e) => {
+                    return fail_with(
+                        cli.format,
+                        "adjoint",
+                        device_choice,
+                        cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3),
+                        "EMX_PARAMS_READ",
+                        &format!("failed to read {}: {e}", params.display()),
+                        ExitCode::from(2),
+                    );
+                }
+            };
+            let spec: AdjointParamSpec = match serde_json::from_str(&spec_text) {
+                Ok(s) => s,
+                Err(e) => {
+                    return fail_with(
+                        cli.format,
+                        "adjoint",
+                        device_choice,
+                        cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3),
+                        "EMX_PARAMS_PARSE",
+                        &format!("failed to parse {}: {e}", params.display()),
+                        ExitCode::from(2),
+                    );
+                }
+            };
+
+            let cfg = SolveConfig {
+                tier: tier.into(),
+                sweep: FrequencySweep {
+                    f_start_hz: f_start_ghz * 1.0e9,
+                    f_stop_hz: f_stop_ghz * 1.0e9,
+                    num_points: points.max(1),
+                    adaptive_afs: false,
+                },
+                ..SolveConfig::default()
+            };
+
+            let adj_out = match solve_with_adjoint(&scene, &cfg, &spec.parameters, device_choice) {
+                Ok(o) => o,
+                Err(e) => {
+                    return fail_with(
+                        cli.format,
+                        "adjoint",
+                        device_choice,
+                        cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3),
+                        "EMX_ADJOINT_ERROR",
+                        &e.to_string(),
+                        ExitCode::from(2),
+                    );
+                }
+            };
+
+            let fd_verification = if verify_fd {
+                match verify_adjoint_vs_fd(&scene, &cfg, &spec.parameters, &adj_out, fd_tol) {
+                    Ok(v) => Some(v),
+                    Err(e) => {
+                        return fail_with(
+                            cli.format,
+                            "adjoint",
+                            device_choice,
+                            cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3),
+                            "EMX_FD_VERIFY_ERROR",
+                            &e.to_string(),
+                            ExitCode::from(2),
+                        );
+                    }
+                }
+            } else {
+                None
+            };
+
+            let all_fd_ok = fd_verification
+                .as_ref()
+                .is_none_or(|v| v.iter().all(|e| e.passed));
+            let tier_str = match adj_out.resolved_tier {
+                SolverTier::Peec => "peec",
+                SolverTier::FullWave | SolverTier::Auto => "full_wave",
+            };
+            let out_path = if let Some(p) = &out {
+                let s = serde_json::to_string_pretty(&adj_out.gradients).unwrap_or_default();
+                if let Err(e) = fs::write(p, s) {
+                    return fail_with(
+                        cli.format,
+                        "adjoint",
+                        device_choice,
+                        cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3),
+                        "EMX_ADJOINT_WRITE",
+                        &e.to_string(),
+                        ExitCode::from(2),
+                    );
+                }
+                Some(p.display().to_string())
+            } else {
+                None
+            };
+
+            let overhead_pct = if cli.timing {
+                Some(100.0 * adj_out.adjoint_wall_ms / adj_out.forward_wall_ms.max(1.0e-3))
+            } else {
+                None
+            };
+            let payload = AdjointPayload {
+                scene_name: scene.name,
+                tier: tier_str.into(),
+                num_ports: adj_out.network.num_ports,
+                num_frequencies: adj_out.network.frequencies_hz.len(),
+                num_parameters: adj_out.gradients.len(),
+                num_nodes: adj_out.num_nodes,
+                num_branches: adj_out.num_branches,
+                forward_wall_ms: cli.timing.then_some(adj_out.forward_wall_ms),
+                adjoint_wall_ms: cli.timing.then_some(adj_out.adjoint_wall_ms),
+                overhead_pct,
+                out_path,
+                gradients: adj_out.gradients,
+                fd_verification,
+            };
+            let wall_ms = cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3);
+            if cli.format == OutputFormat::Json {
+                emit_json(&Envelope {
+                    schema: "rusteda.v1",
+                    ok: all_fd_ok,
+                    status: if all_fd_ok { "pass" } else { "fail" },
+                    command: "adjoint",
+                    device: adj_out.device_info,
+                    wall_ms,
+                    payload: Some(payload),
+                    diagnostic: None,
+                });
+            } else if !cli.quiet {
+                println!(
+                    "adjoint {} [{}]: {} params x {} freqs | fd_ok={}",
+                    payload.scene_name,
+                    payload.tier,
+                    payload.num_parameters,
+                    payload.num_frequencies,
+                    all_fd_ok
+                );
+            }
+            if all_fd_ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
             }
         }
         Commands::Verify { input } => {

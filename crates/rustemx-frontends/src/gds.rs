@@ -509,6 +509,18 @@ pub fn import_gds_scene(
                 let cy = (bb.min_y + bb.max_y) / 2;
                 let area = p2.net_area_nm2();
                 let radius = (area / std::f64::consts::PI).sqrt().round() as i64;
+                // Only apply single-cut resistance_ohm_per_cut to single-cut polygons; large
+                // merged via pillars/bars (area >> 1 cut) use exact physical pillar conductivity!
+                let r_override = vlayer.resistance_ohm_per_cut.and_then(|r_cut| {
+                    let h_m = (vlayer.thickness_nm as f64) * 1.0e-9;
+                    let a_m2 = area * 1.0e-18;
+                    let r_geom = h_m / (vlayer.sigma_s_per_m * a_m2).max(1.0e-30);
+                    if r_geom < 0.5 * r_cut {
+                        None
+                    } else {
+                        Some(r_cut)
+                    }
+                });
                 vias.push(ViaBarrel {
                     id: next_via_id,
                     net: format!("VIA_{next_via_id}"),
@@ -516,7 +528,7 @@ pub fn import_gds_scene(
                     radius_nm: radius.max(50),
                     lower_layer: vlayer.lower_layer.clone(),
                     upper_layer: vlayer.upper_layer.clone(),
-                    resistance_override_ohm: vlayer.resistance_ohm_per_cut,
+                    resistance_override_ohm: r_override,
                 });
                 next_via_id += 1;
             }
