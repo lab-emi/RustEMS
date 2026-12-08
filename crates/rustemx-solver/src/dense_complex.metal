@@ -9,9 +9,147 @@
 //    matrix-matrix product C = A * B for Ozaki-II / high-precision complex ZGEMM on Metal GPU.
 
 #include <metal_stdlib>
+#include <metal_simdgroup_matrix>
 using namespace metal;
 
 constant uint TILE = 16;
+
+struct BatchedSchurParams {
+    uint ld;       // Leading dimension N of each square row-major matrix A[b]
+    uint stride;   // Matrix stride = N * N in float2 elements
+    uint k_off;    // Panel column/row start offset
+    uint k_len;    // Panel width nb (e.g. 128)
+    uint row_off;  // Trailing submatrix start row (= k_off + k_len)
+    uint col_off;  // Trailing submatrix start col (= k_off + k_len)
+    uint m_rows;   // Trailing rows (= N - row_off)
+    uint n_cols;   // Trailing cols (= N - col_off)
+};
+
+// Hardware-accelerated Apple Silicon simdgroup_float8x8 batched complex Schur-complement update:
+// For batch b = tgid.z:
+//   A_b[row_off + r, col_off + c] -= sum_{p=0..k_len-1} L_b[r, p] * U_b[p, c]
+// Dispatched with 128 threads/TG (4 simdgroups, 32x32 output tile, BK=32, 16 KiB TG mem).
+kernel void cgemm_sub_f32_simdgroup_batched(
+    device float2* A [[buffer(0)]],
+    constant BatchedSchurParams& prm [[buffer(1)]],
+    uint lid [[thread_index_in_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) {
+    threadgroup float sLr[32 * 32];
+    threadgroup float sLi[32 * 32];
+    threadgroup float sUr[32 * 32];
+    threadgroup float sUi[32 * 32];
+
+    const ulong mat_base = ulong(tgid.z) * ulong(prm.stride);
+    const uint tile_row = tgid.y * 32;
+    const uint tile_col = tgid.x * 32;
+    const uint sg_r = (sg_id >> 1) * 16;
+    const uint sg_c = (sg_id & 1) * 16;
+    const uint col_in = lid & 31;
+    const uint row_base = lid >> 5; // 0..3
+
+    simdgroup_float8x8 acc_rp[2][2];
+    simdgroup_float8x8 acc_rm[2][2];
+    simdgroup_float8x8 acc_im[2][2];
+    for (uint i = 0; i < 2; ++i) {
+        for (uint j = 0; j < 2; ++j) {
+            acc_rp[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            acc_rm[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            acc_im[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+    }
+
+    const uint n_tiles = (prm.k_len + 31) >> 5;
+    for (uint t = 0; t < n_tiles; ++t) {
+        const uint k_base = t * 32;
+        const uint gk = k_base + col_in;
+        const uint gc = tile_col + col_in;
+
+        for (uint step = 0; step < 32; step += 4) {
+            const uint r_loc = row_base + step;
+            const uint gr = tile_row + r_loc;
+            float2 lv = (gr < prm.m_rows && gk < prm.k_len)
+                ? A[mat_base + ulong(prm.row_off + gr) * ulong(prm.ld) + ulong(prm.k_off + gk)]
+                : float2(0.0f, 0.0f);
+            sLr[r_loc * 32 + col_in] = lv.x;
+            sLi[r_loc * 32 + col_in] = lv.y;
+
+            const uint gkr = k_base + r_loc;
+            float2 uv = (gkr < prm.k_len && gc < prm.n_cols)
+                ? A[mat_base + ulong(prm.k_off + gkr) * ulong(prm.ld) + ulong(prm.col_off + gc)]
+                : float2(0.0f, 0.0f);
+            sUr[r_loc * 32 + col_in] = uv.x;
+            sUi[r_loc * 32 + col_in] = uv.y;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint kk = 0; kk < 32; kk += 8) {
+            simdgroup_float8x8 lr0, lr1, li0, li1;
+            simdgroup_float8x8 ur0, ur1, ui0, ui1;
+
+            simdgroup_load(lr0, sLr + (sg_r + 0) * 32 + kk, 32);
+            simdgroup_load(lr1, sLr + (sg_r + 8) * 32 + kk, 32);
+            simdgroup_load(li0, sLi + (sg_r + 0) * 32 + kk, 32);
+            simdgroup_load(li1, sLi + (sg_r + 8) * 32 + kk, 32);
+
+            simdgroup_load(ur0, sUr + kk * 32 + (sg_c + 0), 32);
+            simdgroup_load(ur1, sUr + kk * 32 + (sg_c + 8), 32);
+            simdgroup_load(ui0, sUi + kk * 32 + (sg_c + 0), 32);
+            simdgroup_load(ui1, sUi + kk * 32 + (sg_c + 8), 32);
+
+            simdgroup_multiply_accumulate(acc_rp[0][0], lr0, ur0, acc_rp[0][0]);
+            simdgroup_multiply_accumulate(acc_rp[0][1], lr0, ur1, acc_rp[0][1]);
+            simdgroup_multiply_accumulate(acc_rp[1][0], lr1, ur0, acc_rp[1][0]);
+            simdgroup_multiply_accumulate(acc_rp[1][1], lr1, ur1, acc_rp[1][1]);
+
+            simdgroup_multiply_accumulate(acc_rm[0][0], li0, ui0, acc_rm[0][0]);
+            simdgroup_multiply_accumulate(acc_rm[0][1], li0, ui1, acc_rm[0][1]);
+            simdgroup_multiply_accumulate(acc_rm[1][0], li1, ui0, acc_rm[1][0]);
+            simdgroup_multiply_accumulate(acc_rm[1][1], li1, ui1, acc_rm[1][1]);
+
+            simdgroup_multiply_accumulate(acc_im[0][0], lr0, ui0, acc_im[0][0]);
+            simdgroup_multiply_accumulate(acc_im[0][1], lr0, ui1, acc_im[0][1]);
+            simdgroup_multiply_accumulate(acc_im[1][0], lr1, ui0, acc_im[1][0]);
+            simdgroup_multiply_accumulate(acc_im[1][1], lr1, ui1, acc_im[1][1]);
+
+            simdgroup_multiply_accumulate(acc_im[0][0], li0, ur0, acc_im[0][0]);
+            simdgroup_multiply_accumulate(acc_im[0][1], li0, ur1, acc_im[0][1]);
+            simdgroup_multiply_accumulate(acc_im[1][0], li1, ur0, acc_im[1][0]);
+            simdgroup_multiply_accumulate(acc_im[1][1], li1, ur1, acc_im[1][1]);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (uint i = 0; i < 2; ++i) {
+        for (uint j = 0; j < 2; ++j) {
+            const uint off = (sg_r + i * 8) * 32 + (sg_c + j * 8);
+            simdgroup_store(acc_rp[i][j], sLr + off, 32);
+            simdgroup_store(acc_rm[i][j], sLi + off, 32);
+            simdgroup_store(acc_im[i][j], sUr + off, 32);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint gc = tile_col + col_in;
+    if (gc < prm.n_cols) {
+        for (uint step = 0; step < 32; step += 4) {
+            const uint r_loc = row_base + step;
+            const uint gr = tile_row + r_loc;
+            if (gr < prm.m_rows) {
+                const uint sl = r_loc * 32 + col_in;
+                const float re_sub = sLr[sl] - sLi[sl];
+                const float im_sub = sUr[sl];
+                const ulong idx =
+                    mat_base + ulong(prm.row_off + gr) * ulong(prm.ld) + ulong(prm.col_off + gc);
+                float2 cur = A[idx];
+                A[idx] = float2(cur.x - re_sub, cur.y - im_sub);
+            }
+        }
+    }
+}
 
 struct SchurParams {
     uint ld;       // Leading dimension N of square row-major matrix A

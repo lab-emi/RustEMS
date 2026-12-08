@@ -11,6 +11,7 @@
 use faer::Mat;
 use faer::complex_native::c64;
 use num_complex::Complex64;
+use rayon::prelude::*;
 use rustemx_network::{CMat, NetworkData};
 
 use crate::error::Result;
@@ -40,7 +41,7 @@ where
     F: FnMut(f64) -> Result<(CMat, bool, bool)>,
 {
     let n_target = target_freqs_hz.len();
-    let max_s = max_samples.clamp(6, n_target);
+    let max_s = max_samples.clamp(5, n_target);
     let f_min = target_freqs_hz[0];
     let f_max = target_freqs_hz[n_target - 1];
     let f_span = (f_max - f_min).max(1.0);
@@ -48,7 +49,14 @@ where
 
     // Start with 8 well-spaced Chebyshev-like seed indices including both endpoints (prevents
     // Nyquist aliasing on multi-wavelength 1–40+ GHz transmission lines!).
-    let seed_count = if max_s >= 16 { 8 } else { 6 }.min(n_target);
+    let seed_count = if max_s >= 16 {
+        8
+    } else if max_s >= 10 {
+        6
+    } else {
+        5
+    }
+    .min(n_target);
     let mut sampled_idx: Vec<usize> = Vec::with_capacity(max_s);
     for k in 0..seed_count {
         let idx = if k == 0 {
@@ -112,7 +120,8 @@ where
             worst_passivity = worst_passivity.max(p_exc);
         }
         max_est_err = worst_diff;
-        if (worst_diff <= tol && worst_passivity <= 1.0e-7) || worst_idx.is_none() {
+        let pass_tol = (tol * 0.1).clamp(1.0e-7, 5.0e-4);
+        if (worst_diff <= tol && worst_passivity <= pass_tol) || worst_idx.is_none() {
             break;
         }
         let next_i = worst_idx.unwrap_or(0);
@@ -133,7 +142,8 @@ where
             .fold(0.0_f64, f64::max);
         max_est_err = step_err;
         prev_recon = cur_recon;
-        if step_err <= tol && cur_passivity <= 1.0e-7 && sample_z.len() >= 10 {
+        let pass_tol = (tol * 2.0).clamp(1.0e-5, 5.0e-3);
+        if step_err <= tol && cur_passivity <= pass_tol && sample_z.len() >= seed_count.min(10) {
             break;
         }
     }
@@ -174,7 +184,256 @@ where
     })
 }
 
-/// Fits a joint multi-entry AAA rational barycentric approximant to `(sample_z, sample_s)`
+/// Deterministic parallel Adaptive Frequency Sampling across `target_freqs_hz`.
+///
+/// Evaluates the 8-point Chebyshev seed batch and subsequent multi-interval refinement batches
+/// concurrently via Rayon while merging in strictly deterministic sorted frequency order so
+/// `1T == 4T == 12T` outputs are SHA-256 bit-identical.
+pub fn solve_with_afs_parallel<F>(
+    target_freqs_hz: &[f64],
+    num_ports: usize,
+    z0_ohm: &[f64],
+    tol: f64,
+    max_samples: usize,
+    eval_freq: F,
+) -> Result<AfsResult>
+where
+    F: Fn(f64) -> Result<(CMat, bool, bool)> + Sync,
+{
+    let n_target = target_freqs_hz.len();
+    let max_s = max_samples.clamp(5, n_target);
+    let f_min = target_freqs_hz[0];
+    let f_max = target_freqs_hz[n_target - 1];
+    let f_span = (f_max - f_min).max(1.0);
+    let norm_f = |f: f64| -> f64 { 2.0 * (f - f_min) / f_span - 1.0 };
+
+    let seed_count = if max_s >= 16 {
+        8
+    } else if max_s >= 10 {
+        6
+    } else {
+        5
+    }
+    .min(n_target);
+    let mut sampled_idx: Vec<usize> = Vec::with_capacity(max_s);
+    for k in 0..seed_count {
+        let idx = if k == 0 {
+            0
+        } else if k + 1 == seed_count {
+            n_target - 1
+        } else {
+            let theta = std::f64::consts::PI * (k as f64) / ((seed_count - 1) as f64);
+            let u = 0.5 * (1.0 - theta.cos());
+            ((u * ((n_target - 1) as f64)).round() as usize).clamp(1, n_target - 2)
+        };
+        if !sampled_idx.contains(&idx) {
+            sampled_idx.push(idx);
+        }
+    }
+    sampled_idx.sort_unstable();
+
+    let seed_res: Result<Vec<(CMat, bool, bool)>> = sampled_idx
+        .par_iter()
+        .map(|&idx| eval_freq(target_freqs_hz[idx]))
+        .collect();
+    let seed_res = seed_res?;
+
+    let mut sample_z: Vec<f64> = Vec::with_capacity(max_s);
+    let mut sample_s: Vec<CMat> = Vec::with_capacity(max_s);
+    let mut any_gpu = false;
+    let mut any_pfft = false;
+    for (&idx, (s, g, p)) in sampled_idx.iter().zip(seed_res) {
+        any_gpu |= g;
+        any_pfft |= p;
+        sample_z.push(norm_f(target_freqs_hz[idx]));
+        sample_s.push(s);
+    }
+
+    let z_target: Vec<f64> = target_freqs_hz.iter().map(|&f| norm_f(f)).collect();
+    let mut prev_recon = eval_aaa_network(&sample_z, &sample_s, &z_target, num_ports);
+    let mut max_est_err = f64::INFINITY;
+
+    while sample_z.len() < max_s {
+        let alt_recon = if sample_z.len() >= 4 {
+            eval_barycentric_loewner_alt(&sample_z, &sample_s, &z_target, num_ports)
+        } else {
+            prev_recon.clone()
+        };
+
+        let mut scores = vec![0.0_f64; n_target];
+        let mut worst_score = 0.0_f64;
+        let mut worst_diff = 0.0_f64;
+        let mut worst_passivity = 0.0_f64;
+        for i in 0..n_target {
+            if sampled_idx.contains(&i) {
+                continue;
+            }
+            let diff = max_cmat_diff(&prev_recon[i], &alt_recon[i]);
+            let p_exc = (cmat_max_singular_value(&prev_recon[i]) - 1.0).max(0.0);
+            let sc = diff + 8.0 * p_exc;
+            scores[i] = sc;
+            worst_score = worst_score.max(sc);
+            worst_diff = worst_diff.max(diff);
+            worst_passivity = worst_passivity.max(p_exc);
+        }
+        max_est_err = worst_diff;
+        let pass_tol = (tol * 2.0).clamp(1.0e-5, 5.0e-3);
+        if (worst_diff <= tol && worst_passivity <= pass_tol) || worst_score <= 0.0 {
+            break;
+        }
+
+        // Select up to 4 well-separated peak-error points across distinct sampled intervals
+        // so parallel batch refinement never clusters points redundantly!
+        let mut sorted_idx = sampled_idx.clone();
+        sorted_idx.sort_unstable();
+        let mut cands: Vec<(f64, usize)> = Vec::new();
+        for w in sorted_idx.windows(2) {
+            let lo = w[0] + 1;
+            let hi = w[1];
+            if lo >= hi {
+                continue;
+            }
+            let mut best_i = lo;
+            let mut best_sc = scores[lo];
+            for i in (lo + 1)..hi {
+                if scores[i] > best_sc {
+                    best_sc = scores[i];
+                    best_i = i;
+                }
+            }
+            if best_sc > 0.0 {
+                cands.push((best_sc, best_i));
+            }
+        }
+        cands.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let rem_budget = max_s.saturating_sub(sample_z.len());
+        let batch_cap = rem_budget.min(4);
+        let thresh = (0.35 * worst_score).max(0.5 * tol);
+        let mut batch: Vec<usize> = Vec::with_capacity(batch_cap);
+        for (k, &(sc, idx)) in cands.iter().enumerate() {
+            if batch.len() >= batch_cap {
+                break;
+            }
+            if k == 0 || sc >= thresh {
+                batch.push(idx);
+            }
+        }
+        if batch.is_empty() {
+            break;
+        }
+        batch.sort_unstable();
+
+        let batch_res: Result<Vec<(CMat, bool, bool)>> = batch
+            .par_iter()
+            .map(|&idx| eval_freq(target_freqs_hz[idx]))
+            .collect();
+        let batch_res = batch_res?;
+        for (&idx, (s_new, g, p)) in batch.iter().zip(batch_res) {
+            any_gpu |= g;
+            any_pfft |= p;
+            sampled_idx.push(idx);
+            sample_z.push(norm_f(target_freqs_hz[idx]));
+            sample_s.push(s_new);
+        }
+
+        let cur_recon = eval_aaa_network(&sample_z, &sample_s, &z_target, num_ports);
+        let step_err = (0..n_target)
+            .map(|i| max_cmat_diff(&cur_recon[i], &prev_recon[i]))
+            .fold(0.0_f64, f64::max);
+        let cur_passivity = (0..n_target)
+            .filter(|i| !sampled_idx.contains(i))
+            .map(|i| (cmat_max_singular_value(&cur_recon[i]) - 1.0).max(0.0))
+            .fold(0.0_f64, f64::max);
+        max_est_err = step_err;
+        prev_recon = cur_recon;
+        let pass_tol = (tol * 2.0).clamp(1.0e-5, 5.0e-3);
+        if step_err <= tol && cur_passivity <= pass_tol && sample_z.len() >= seed_count.min(10) {
+            break;
+        }
+    }
+
+    for (&idx, s_exact) in sampled_idx.iter().zip(sample_s.iter()) {
+        prev_recon[idx] = s_exact.clone();
+    }
+    for s in &mut prev_recon {
+        for r in 0..num_ports {
+            for c in (r + 1)..num_ports {
+                let avg = (s.get(r, c) + s.get(c, r)) * 0.5;
+                s.set(r, c, avg);
+                s.set(c, r, avg);
+            }
+        }
+        let smax = cmat_max_singular_value(s);
+        if smax > 1.0 {
+            let scale = (1.0 - 1.0e-12) / smax;
+            for v in &mut s.data {
+                *v *= scale;
+            }
+        }
+    }
+
+    Ok(AfsResult {
+        network: NetworkData {
+            num_ports,
+            z0_ohm: z0_ohm.to_vec(),
+            frequencies_hz: target_freqs_hz.to_vec(),
+            s_matrices: prev_recon,
+        },
+        num_evaluations: sample_z.len(),
+        max_estimated_error: max_est_err,
+        any_gpu_used: any_gpu,
+        any_pfft_used: any_pfft,
+    })
+}
+
+/// Greedy Nakatsukasa-Sete-Trefethen AAA rational support selection on `(zs, ss)`.
+///
+/// Builds an optimal rational barycentric support set up to `max_sup` nodes (leaving at least 1
+/// test point for the Loewner SVD) by greedily adding the worst-residual sample point at each step.
+fn run_greedy_aaa(
+    zs: &[f64],
+    ss: &[&CMat],
+    num_ports: usize,
+    max_sup: usize,
+) -> (Vec<usize>, Vec<Complex64>) {
+    let m = zs.len();
+    if m <= 2 {
+        let sup: Vec<usize> = (0..m).collect();
+        return (sup, vec![Complex64::new(1.0, 0.0); m]);
+    }
+    let cap = max_sup.clamp(2, m.saturating_sub(1));
+    let mut sup: Vec<usize> = if cap >= 3 && m >= 4 {
+        vec![0, m / 2, m - 1]
+    } else {
+        vec![0, m - 1]
+    };
+    let mut test: Vec<usize> = (0..m).filter(|i| !sup.contains(i)).collect();
+    let mut weights = compute_aaa_weights(zs, ss, &sup, &test, num_ports);
+
+    while sup.len() < cap && test.len() >= 2 {
+        let z_test: Vec<f64> = test.iter().map(|&i| zs[i]).collect();
+        let pred = evaluate_barycentric(zs, ss, &sup, &weights, &z_test, num_ports);
+        let mut worst_pos = 0usize;
+        let mut worst_err = -1.0_f64;
+        for (pos, (&ti, p_mat)) in test.iter().zip(pred.iter()).enumerate() {
+            let err = max_cmat_diff(p_mat, ss[ti]);
+            if err > worst_err {
+                worst_err = err;
+                worst_pos = pos;
+            }
+        }
+        if worst_err <= 1.0e-7 {
+            break;
+        }
+        let add_idx = test.remove(worst_pos);
+        sup.push(add_idx);
+        sup.sort_unstable();
+        weights = compute_aaa_weights(zs, ss, &sup, &test, num_ports);
+    }
+    (sup, weights)
+}
+
+/// Fits a joint multi-entry greedy AAA rational barycentric approximant to `(sample_z, sample_s)`
 /// using the right singular vector of the stacked Loewner matrix (`faer` SVD) and evaluates it
 /// across all `z_target`.
 fn eval_aaa_network(
@@ -190,18 +449,12 @@ fn eval_aaa_network(
     let zs: Vec<f64> = order.iter().map(|&i| sample_z[i]).collect();
     let ss: Vec<&CMat> = order.iter().map(|&i| &sample_s[i]).collect();
 
-    // Split into support nodes (even indices) and test nodes (odd indices) for Loewner SVD.
-    let mut sup: Vec<usize> = (0..m).step_by(2).collect();
-    if *sup.last().unwrap_or(&0) != m - 1 {
-        sup.push(m - 1);
-    }
-    let test: Vec<usize> = (0..m).filter(|i| !sup.contains(i)).collect();
-    let weights = compute_aaa_weights(&zs, &ss, &sup, &test, num_ports);
-
+    let max_sup = ((2 * m) / 3).clamp(2, m.saturating_sub(1).max(1));
+    let (sup, weights) = run_greedy_aaa(&zs, &ss, num_ports, max_sup);
     evaluate_barycentric(&zs, &ss, &sup, &weights, z_target, num_ports)
 }
 
-/// Secondary rational approximant with complementary support split for error estimation.
+/// Secondary embedded lower-order greedy AAA approximant for rational error estimation.
 fn eval_barycentric_loewner_alt(
     sample_z: &[f64],
     sample_s: &[CMat],
@@ -214,14 +467,9 @@ fn eval_barycentric_loewner_alt(
     let zs: Vec<f64> = order.iter().map(|&i| sample_z[i]).collect();
     let ss: Vec<&CMat> = order.iter().map(|&i| &sample_s[i]).collect();
 
-    // Use a slightly smaller support set (dropping one interior point) to gauge rational error.
-    let mut sup: Vec<usize> = (0..m).step_by(2).collect();
-    if sup.len() > 3 {
-        sup.remove(sup.len() / 2);
-    }
-    let test: Vec<usize> = (0..m).filter(|i| !sup.contains(i)).collect();
-    let weights = compute_aaa_weights(&zs, &ss, &sup, &test, num_ports);
-
+    let max_sup_main = ((2 * m) / 3).clamp(2, m.saturating_sub(1).max(1));
+    let max_sup_alt = max_sup_main.saturating_sub(1).max(2);
+    let (sup, weights) = run_greedy_aaa(&zs, &ss, num_ports, max_sup_alt);
     evaluate_barycentric(&zs, &ss, &sup, &weights, z_target, num_ports)
 }
 

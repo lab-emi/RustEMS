@@ -51,6 +51,27 @@ pub enum KicadEditOp {
         new_end_x_mm: f64,
         new_end_y_mm: f64,
     },
+    /// Surgically update `(start x y)`, `(end x y)`, and optionally `(width w)` on a `(segment ...)`
+    /// matching `net` (and optional `uuid` / `layer`), e.g. for resonator length, width, and gap tuning.
+    SetSegmentGeometry {
+        net: String,
+        #[serde(default)]
+        uuid: Option<String>,
+        #[serde(default)]
+        layer: Option<String>,
+        start_x_mm: f64,
+        start_y_mm: f64,
+        end_x_mm: f64,
+        end_y_mm: f64,
+        #[serde(default)]
+        width_mm: Option<f64>,
+    },
+    /// Surgically reposition a `(footprint ...)` identified by its Reference designator (`"J1"`, `"J2"`, ...).
+    SetFootprintPos {
+        reference: String,
+        x_mm: f64,
+        y_mm: f64,
+    },
 }
 
 /// Summary receipt of a `rustemx kicad-edit` back-annotation run.
@@ -247,6 +268,103 @@ pub fn apply_kicad_edits(src: &str, ops: &[KicadEditOp]) -> Result<(String, Kica
                     }
                 }
             }
+            KicadEditOp::SetSegmentGeometry {
+                net,
+                uuid,
+                layer,
+                start_x_mm,
+                start_y_mm,
+                end_x_mm,
+                end_y_mm,
+                width_mm,
+            } => {
+                if !start_x_mm.is_finite()
+                    || !start_y_mm.is_finite()
+                    || !end_x_mm.is_finite()
+                    || !end_y_mm.is_finite()
+                    || width_mm.is_some_and(|w| !w.is_finite() || w <= 0.0)
+                {
+                    return Err(FrontendError::Coded {
+                        code: "EMX_KICAD_EDIT_VALUE",
+                        message: format!("invalid segment geometry for net '{net}'"),
+                    });
+                }
+                for item in items {
+                    if item.head_and_tail().map(|(h, _)| h) != Some("segment") {
+                        continue;
+                    }
+                    if resolve_net(item, &nets) != *net {
+                        continue;
+                    }
+                    if let Some(req_uuid) = uuid {
+                        if child_atom(item, "uuid") != Some(req_uuid.as_str()) {
+                            continue;
+                        }
+                    }
+                    if let Some(req_layer) = layer {
+                        if child_atom(item, "layer") != Some(req_layer.as_str()) {
+                            continue;
+                        }
+                    }
+                    if let Some(s_parts) = item.find_child("start").and_then(SExpr::as_list) {
+                        if s_parts.len() >= 3 {
+                            replacements.push((s_parts[1].span(), format!("{start_x_mm:.6}")));
+                            replacements.push((s_parts[2].span(), format!("{start_y_mm:.6}")));
+                        }
+                    }
+                    if let Some(e_parts) = item.find_child("end").and_then(SExpr::as_list) {
+                        if e_parts.len() >= 3 {
+                            replacements.push((e_parts[1].span(), format!("{end_x_mm:.6}")));
+                            replacements.push((e_parts[2].span(), format!("{end_y_mm:.6}")));
+                        }
+                    }
+                    if let Some(w_val) = width_mm {
+                        if let Some(w_parts) = item.find_child("width").and_then(SExpr::as_list) {
+                            if w_parts.len() >= 2 {
+                                replacements.push((w_parts[1].span(), format!("{w_val:.6}")));
+                            }
+                        }
+                    }
+                }
+            }
+            KicadEditOp::SetFootprintPos {
+                reference,
+                x_mm,
+                y_mm,
+            } => {
+                if !x_mm.is_finite() || !y_mm.is_finite() {
+                    return Err(FrontendError::Coded {
+                        code: "EMX_KICAD_EDIT_VALUE",
+                        message: format!("invalid footprint position for '{reference}'"),
+                    });
+                }
+                for item in items {
+                    if item.head_and_tail().map(|(h, _)| h) != Some("footprint") {
+                        continue;
+                    }
+                    let mut matched = false;
+                    for prop in item.children_with_tag("property") {
+                        if let Some(parts) = prop.as_list() {
+                            if parts.len() >= 3
+                                && parts[1].as_atom() == Some("Reference")
+                                && parts[2].as_atom() == Some(reference.as_str())
+                            {
+                                matched = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !matched {
+                        continue;
+                    }
+                    if let Some(at_parts) = item.find_child("at").and_then(SExpr::as_list) {
+                        if at_parts.len() >= 3 {
+                            replacements.push((at_parts[1].span(), format!("{x_mm:.6}")));
+                            replacements.push((at_parts[2].span(), format!("{y_mm:.6}")));
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -299,4 +417,56 @@ fn resolve_net(node: &SExpr, nets: &BTreeMap<i64, String>) -> String {
         }
     }
     String::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kicad::{KicadImportOptions, import_kicad_pcb};
+    use rustemx_geom::ResourceLimits;
+
+    #[test]
+    fn kicad_edit_updates_segment_geometry_and_footprint_pos_roundtrip() {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/v02/kicad_28ghz_coupled_bpf.kicad_pcb");
+        let src = fs::read_to_string(&path).expect("read bpf kicad_pcb");
+        let edits = vec![
+            KicadEditOp::SetSegmentGeometry {
+                net: "RES1".into(),
+                uuid: Some("afe21a28-552c-5922-86d3-34442f36d076".into()),
+                layer: Some("F.Cu".into()),
+                start_x_mm: 2.35,
+                start_y_mm: 2.70,
+                end_x_mm: 5.45,
+                end_y_mm: 2.70,
+                width_mm: Some(0.46),
+            },
+            KicadEditOp::SetFootprintPos {
+                reference: "J2".into(),
+                x_mm: 8.40,
+                y_mm: 4.10,
+            },
+        ];
+        let (edited, receipt) = apply_kicad_edits(&src, &edits).expect("apply kicad edits");
+        assert_eq!(receipt.edits_applied, 7); // 2 start + 2 end + 1 width + 2 footprint coords
+        assert!(edited.contains("2.350000"));
+        assert!(edited.contains("5.450000"));
+        assert!(edited.contains("0.460000"));
+        assert!(edited.contains("8.400000"));
+        assert!(edited.contains("4.100000"));
+        // Verify edited file still imports cleanly as a valid KiCad PCB scene!
+        let tmp = tempfile::NamedTempFile::new().expect("tmp");
+        fs::write(tmp.path(), &edited).expect("write tmp");
+        let scene = import_kicad_pcb(
+            tmp.path(),
+            &KicadImportOptions::default(),
+            &ResourceLimits::default(),
+        )
+        .expect("re-import edited kicad_pcb");
+        assert!(scene.conductors.len() >= 6);
+        assert!(
+            scene.conductors.iter().any(|c| c.net == "RES1"),
+            "RES1 must survive back-annotation"
+        );
+    }
 }

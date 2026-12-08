@@ -271,8 +271,9 @@ pub fn surface_impedance(
     };
 
     let k_rough = roughness.factor(delta);
-    // Roughness multiplies surface resistance (approaches 1.0 smoothly at DC so R_dc is untouched).
-    Complex64::new(z_smooth.re * k_rough, z_smooth.im)
+    // Causal surface roughness multiplies complex skin-effect impedance Z_s = R_s + j X_s
+    // (equivalent to sigma_eff = sigma / K^2 in the skin-depth regime; approaches 1.0 at DC).
+    z_smooth * k_rough
 }
 
 /// Exact analytical derivative $\partial Z_s / \partial R_q$ (Ohm/sq per micrometer).
@@ -296,7 +297,7 @@ pub fn d_surface_impedance_d_rq_um(
         excitation,
     );
     let dk = roughness.d_factor_d_rq_um(delta);
-    Complex64::new(z_smooth.re * dk, 0.0)
+    z_smooth * dk
 }
 
 #[cfg(test)]

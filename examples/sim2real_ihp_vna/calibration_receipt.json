@@ -1,0 +1,78 @@
+{
+  "schema": "rustemx.sim2real_calibrate_receipt.v1",
+  "device": {
+    "requested": "auto",
+    "resolved": "cpu",
+    "gpu_used": false,
+    "gpu_kernel_attribution": "0% GPU (pure-Rust CPU f64)"
+  },
+  "wall_s": 9.58,
+  "tier": "peec",
+  "iterations": 11,
+  "converged": true,
+  "train_frequencies": 10,
+  "holdout_frequencies": 3,
+  "train_rms_before": 0.012778003491214203,
+  "train_rms_after": 0.0025066799756628564,
+  "holdout_rms_before": 0.01179227754002363,
+  "holdout_rms_after": 0.0029063790196582127,
+  "holdout_rms_reduction_pct": 75.35353955337462,
+  "parameters": [
+    {
+      "name": "sio2_eps_r",
+      "initial": 4.1,
+      "calibrated": 5.2737498679950505,
+      "min": 3.0,
+      "max": 5.5,
+      "at_bound": false
+    },
+    {
+      "name": "sio2_tan_delta",
+      "initial": 0.0005,
+      "calibrated": 0.004079999999999999,
+      "min": 0.0001,
+      "max": 0.02,
+      "at_bound": false
+    },
+    {
+      "name": "sio2_thickness_m",
+      "initial": 1.573e-05,
+      "calibrated": 1.5514106128860766e-05,
+      "min": 1e-05,
+      "max": 2.2e-05,
+      "at_bound": false
+    },
+    {
+      "name": "tm2_thickness_m",
+      "initial": 3e-06,
+      "calibrated": 2.979231125286539e-06,
+      "min": 1.8e-06,
+      "max": 4.5e-06,
+      "at_bound": false
+    },
+    {
+      "name": "tm2_rq_um",
+      "initial": 0.08,
+      "calibrated": 0.01,
+      "min": 0.01,
+      "max": 1.0,
+      "at_bound": true
+    },
+    {
+      "name": "si_sigma_s_per_m",
+      "initial": 2.0,
+      "calibrated": 9.053551910956866,
+      "min": 0.2,
+      "max": 25.0,
+      "at_bound": false
+    }
+  ],
+  "checks": {
+    "iters_lt_25": true,
+    "wall_lt_10s": true,
+    "holdout_reduction_ge_50pct": true,
+    "holdout_rms_after_le_0p025": true,
+    "out_stackup_written": true
+  },
+  "all_passed": true
+}

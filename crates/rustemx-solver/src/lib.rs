@@ -10,6 +10,7 @@
 
 pub mod adjoint;
 pub mod afs;
+pub mod calibrate;
 pub mod config;
 pub mod dense_linalg;
 pub mod error;
@@ -17,7 +18,9 @@ pub mod layered_green;
 pub mod mpie;
 pub mod peec;
 pub mod pfft;
+pub mod rwg_adjoint;
 pub mod rwg_mpie;
+pub(crate) mod rwg_pfft;
 
 pub use adjoint::{
     AdjointParam, AdjointParamKind, AdjointParamSpec, AdjointSolveOutput, ComplexPair,
@@ -25,9 +28,14 @@ pub use adjoint::{
     solve_with_adjoint, verify_adjoint_vs_fd,
 };
 pub use afs::{AfsResult, solve_with_afs};
+pub use calibrate::{
+    CalibrateConfig, CalibrateOutput, CalibrateParam, CalibrateParamSpec, CalibratedParamSummary,
+    apply_scene_param, calibrate_scene, read_scene_param,
+};
 pub use config::{ExecutionDeviceInfo, FrequencySweep, LinearSolverMode, SolveConfig, SolverTier};
 pub use dense_linalg::{
-    DenseSolveResult, solve_complex_cpu, solve_complex_dense, zgemm_high_precision,
+    DenseSolveResult, solve_complex_batch_dense, solve_complex_cpu, solve_complex_dense,
+    zgemm_high_precision,
 };
 pub use error::{Result, SolverError};
 pub use layered_green::{
@@ -39,7 +47,12 @@ pub use peec::{
     BranchKind, PeecBranch, PeecModel, PeecNode, PeecPort, PeecSolveOutput, build_peec_model,
     compute_layer_z_em, solve_peec,
 };
-pub use pfft::{GmresStats, PfftOperator, fft_1d_radix2, fft_3d_radix2, solve_pfft_gmres};
+pub use pfft::{
+    FftPlan1D, GmresStats, KrylovRecycleSpace, MortonBlockJacobi, PfftOperator,
+    QuarticLagrange2dStencil, Stratified2dFftEngine, fft_1d_radix2, fft_2d_with_plans,
+    fft_3d_radix2, fgmres_recycled, solve_pfft_gmres,
+};
+pub use rwg_adjoint::{solve_rwg_with_adjoint, verify_rwg_adjoint_vs_fd};
 pub use rwg_mpie::{
     WavePortCalibration, build_rwg_current_overlay, build_rwg_mpie_mesh, solve_rwg_mpie,
 };

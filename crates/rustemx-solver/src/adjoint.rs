@@ -38,16 +38,16 @@ use crate::dense_linalg::solve_complex_dense;
 use crate::error::{Result, SolverError};
 use crate::layered_green::{RadialGreenTable, StratifiedMedium};
 use crate::mpie::{
-    build_mpie_model, compute_model_radial_bounds, mpie_branch_mutual_inductance,
-    mpie_branch_self_inductance, mpie_far_blend_weight, mpie_panel_mutual_potential,
-    mpie_panel_self_potential,
+    compute_model_radial_bounds, mpie_branch_mutual_inductance, mpie_branch_self_inductance,
+    mpie_far_blend_weight, mpie_panel_mutual_potential, mpie_panel_self_potential,
 };
 use crate::peec::{
-    PeecBranch, PeecModel, PeecNode, SurfacePanel, assemble_condensed_p_matrix,
+    PanelFace, PeecBranch, PeecModel, PeecNode, SurfacePanel, assemble_condensed_p_matrix,
     branch_internal_impedance, branch_mutual_inductance_free, branch_self_inductance_ext,
     branch_substrate_delta_inductance, build_peec_model, build_surface_panels,
     bundle_common_mode_reactance, compute_vertical_port_inductance, panel_mutual_potential,
-    panel_self_potential, surface_panel_mutual_potential, surface_panel_self_potential,
+    panel_self_potential, surface_panel_mutual_potential, surface_panel_mutual_potential_cached,
+    surface_panel_self_potential,
 };
 
 /// Axis along which a conductor shape's width is perturbed.
@@ -72,6 +72,9 @@ pub enum AdjointParamKind {
     StackupTanDelta { dielectric: String },
     /// Dielectric bulk conductivity $\sigma$ in S/m (e.g. lossy silicon substrate).
     StackupSigma { dielectric: String },
+    /// Dielectric layer thickness $t_{\text{diel}}$ in meters (shifts layers above and scales
+    /// embedded conductors proportionally within the dielectric).
+    StackupThickness { dielectric: String },
     /// Conductor surface roughness (Huray `surface_ratio`, or Hammerstad `rq_um`).
     ConductorRoughness { conductor: String },
     /// Conductor bulk electrical conductivity $\sigma$ in S/m.
@@ -242,6 +245,34 @@ fn collect_z_bits(model: &PeecModel) -> Vec<u64> {
     z_set.into_iter().collect()
 }
 
+/// Precomputed frequency-independent perturbed PEEC model for a `StackupThickness` parameter.
+struct StackThickPerturb {
+    sc_p: Scene,
+    m_p: PeecModel,
+    zl_p: Vec<u64>,
+    h: f64,
+}
+
+fn build_stack_thick_perturbation(
+    scene: &Scene,
+    cfg: &SolveConfig,
+    kind: &AdjointParamKind,
+) -> Result<Option<StackThickPerturb>> {
+    let AdjointParamKind::StackupThickness { dielectric } = kind else {
+        return Ok(None);
+    };
+    let di = find_dielectric_idx(&scene.stackup, dielectric)?;
+    let d = &scene.stackup.dielectrics[di];
+    let t0_nm = d.z_top_nm - d.z_bottom_nm;
+    let h_nm = ((t0_nm as f64) * 1.0e-5).round().max(1.0) as i64;
+    let h = (h_nm as f64) * NM_TO_M;
+    let mut sc_p = scene.clone();
+    apply_dielectric_thickness_nm(&mut sc_p.stackup, di, t0_nm + h_nm);
+    let m_p = build_peec_model(&sc_p, cfg)?;
+    let zl_p = collect_z_bits(&m_p);
+    Ok(Some(StackThickPerturb { sc_p, m_p, zl_p, h }))
+}
+
 /// Precomputed topology-invariant sparse geometric perturbation for a single parameter.
 struct GeomPerturb {
     h: f64,
@@ -267,11 +298,11 @@ pub fn solve_with_adjoint(
         SolverTier::Peec => SolverTier::Peec,
         SolverTier::FullWave | SolverTier::Auto => SolverTier::FullWave,
     };
+    if resolved_tier == SolverTier::FullWave {
+        return crate::rwg_adjoint::solve_rwg_with_adjoint(scene, cfg, params, device_choice);
+    }
     let freqs = cfg.sweep.frequencies_hz(&cfg.limits)?;
-    let model = match resolved_tier {
-        SolverTier::Peec => build_peec_model(scene, cfg)?,
-        SolverTier::FullWave | SolverTier::Auto => build_mpie_model(scene, cfg)?,
-    };
+    let model = build_peec_model(scene, cfg)?;
     solve_model_with_adjoint(
         scene,
         &model,
@@ -341,11 +372,15 @@ fn solve_model_with_adjoint(
             "metal blocked complex LU Schur-complement + f64 iterative refinement".into();
     }
 
-    // 2. Precompute topology-invariant sparse geometric perturbations ONCE across all frequencies.
+    // 2. Precompute topology-invariant sparse geometric & stackup-thickness perturbations ONCE across all frequencies.
     let t_adj = Instant::now();
     let geom_perturbs: Vec<Option<GeomPerturb>> = params
         .iter()
         .map(|p| build_geom_perturbation(scene, model, &p.kind))
+        .collect::<Result<Vec<_>>>()?;
+    let stack_thick_perturbs: Vec<Option<StackThickPerturb>> = params
+        .par_iter()
+        .map(|p| build_stack_thick_perturbation(scene, cfg, &p.kind))
         .collect::<Result<Vec<_>>>()?;
 
     // 3. Evaluate reciprocal adjoint dZ_port/dp_k across all (freq, param) pairs with ZERO LU solves!
@@ -361,10 +396,12 @@ fn solve_model_with_adjoint(
         .map(|&(ki, fi)| {
             eval_dz_port_dp(
                 scene,
+                cfg,
                 model,
                 &fwd_states[fi],
                 &params[ki].kind,
                 geom_perturbs[ki].as_ref(),
+                stack_thick_perturbs[ki].as_ref(),
                 &z_bits,
                 rho_min,
                 rho_max,
@@ -479,13 +516,12 @@ pub fn verify_adjoint_vs_fd(
     adj_out: &AdjointSolveOutput,
     rel_tol: f64,
 ) -> Result<Vec<FdVerificationEntry>> {
+    if adj_out.resolved_tier != SolverTier::Peec {
+        return crate::rwg_adjoint::verify_rwg_adjoint_vs_fd(scene, cfg, params, adj_out, rel_tol);
+    }
     let freqs = cfg.sweep.frequencies_hz(&cfg.limits)?;
-    let full_wave = adj_out.resolved_tier != SolverTier::Peec;
-    let model = if full_wave {
-        build_mpie_model(scene, cfg)?
-    } else {
-        build_peec_model(scene, cfg)?
-    };
+    let full_wave = false;
+    let model = build_peec_model(scene, cfg)?;
     let (_, rho_min, rho_max) = compute_model_radial_bounds(&model);
     let h_scale = (rho_min * 20.0).max(1.0e-8);
     let np = model.ports.len();
@@ -498,7 +534,8 @@ pub fn verify_adjoint_vs_fd(
         // Build full independent +/-h forward solves (full LU factorization at +h and -h!)
         // sharing the exact radial table bounds (rho_min, rho_max) of the forward solve so
         // spline knot placement is 100% invariant between forward, adjoint, and FD!
-        let (sc_p, sc_m, mod_p, mod_m, h) = build_fd_perturbed_pair(scene, &model, &param.kind)?;
+        let (sc_p, sc_m, mod_p, mod_m, h) =
+            build_fd_perturbed_pair(scene, cfg, &model, &param.kind)?;
         let zl_p = collect_z_bits(&mod_p);
         let zl_m = collect_z_bits(&mod_m);
         for (fi, &freq_hz) in freqs.iter().enumerate() {
@@ -871,10 +908,12 @@ fn solve_forward_state(
 #[allow(clippy::too_many_arguments)]
 fn eval_dz_port_dp(
     scene: &Scene,
+    _cfg: &SolveConfig,
     model: &PeecModel,
     st: &ForwardFreqState,
     kind: &AdjointParamKind,
     geom_opt: Option<&GeomPerturb>,
+    stack_thick_opt: Option<&StackThickPerturb>,
     z_levels: &[u64],
     rho_min: f64,
     rho_max: f64,
@@ -1062,18 +1101,42 @@ fn eval_dz_port_dp(
             Ok(dz_port)
         }
 
-        // 2. Stackup dielectric parameters: differentiate ONLY the 1D radial Green's tables!
+        AdjointParamKind::StackupThickness { .. } => {
+            let stp = stack_thick_opt.ok_or_else(|| SolverError::Coded {
+                code: "EMX_ADJOINT_PARAM",
+                message: "missing precomputed StackupThickness perturbation".into(),
+            })?;
+            let st_p = solve_forward_state(
+                &stp.sc_p,
+                &stp.m_p,
+                st.freq_hz,
+                &stp.zl_p,
+                rho_min,
+                rho_max,
+                h_scale,
+                full_wave,
+                false,
+                usize::MAX,
+            )?;
+            let inv_h = 1.0 / stp.h;
+            for r in 0..np {
+                for c in 0..np {
+                    dz_port.set(r, c, (st_p.z_port.get(r, c) - st.z_port.get(r, c)) * inv_h);
+                }
+            }
+            Ok(dz_port)
+        }
+        // 2. Stackup dielectric parameters: differentiate ONLY the 1D radial Green's tables,
+        //    reusing the already-computed nominal `st.tables` (cutting Sommerfeld builds 2x!).
         //    Every geometric / static term (`l_free`, `m_img_exact`, `g_static`, `rect_inv_r`)
-        //    is independent of dielectric constants and cancels analytically — cutting the
-        //    bilinear contraction cost by >15x with ZERO loss of accuracy!
+        //    is independent of dielectric constants and cancels analytically.
         AdjointParamKind::StackupEpsR { .. }
         | AdjointParamKind::StackupTanDelta { .. }
         | AdjointParamKind::StackupSigma { .. } => {
-            let (st_plus, st_minus, h) = perturb_stackup_for_param(&scene.stackup, kind)?;
-            let inv_2h = 0.5 / h;
+            let (st_plus, h) = perturb_stackup_forward_for_param(&scene.stackup, kind)?;
+            let inv_h = 1.0 / h;
             let n_rad = if full_wave { 36 } else { 28 };
             let med_p = StratifiedMedium::from_stackup(&st_plus, st.freq_hz);
-            let med_m = StratifiedMedium::from_stackup(&st_minus, st.freq_hz);
 
             let mut z_pairs: Vec<(u64, u64)> = Vec::new();
             for (ia, &za) in z_levels.iter().enumerate() {
@@ -1082,31 +1145,26 @@ fn eval_dz_port_dp(
                     z_pairs.push(key);
                 }
             }
-            let built: Vec<(
-                (u64, u64),
-                RadialGreenTable,
-                RadialGreenTable,
-                DiffGreenTable,
-            )> = z_pairs
+            let built: Vec<((u64, u64), RadialGreenTable, DiffGreenTable)> = z_pairs
                 .into_par_iter()
                 .map(|key| {
                     let za_m = f64::from_bits(key.0);
                     let zb_m = f64::from_bits(key.1);
                     let tp = med_p.build_radial_table(za_m, zb_m, rho_min, rho_max, n_rad);
-                    let tm = med_m.build_radial_table(za_m, zb_m, rho_min, rho_max, n_rad);
-                    let dt = DiffGreenTable::from_pair(&tp, &tm, inv_2h);
-                    (key, tp, tm, dt)
+                    let t0 = &st.tables[&key];
+                    let dt = DiffGreenTable::from_pair(&tp, t0, inv_h);
+                    (key, tp, dt)
                 })
                 .collect();
 
             let mut tbls_p: BTreeMap<(u64, u64), RadialGreenTable> = BTreeMap::new();
-            let mut tbls_m: BTreeMap<(u64, u64), RadialGreenTable> = BTreeMap::new();
             let mut dtbls: BTreeMap<(u64, u64), DiffGreenTable> = BTreeMap::new();
-            for (key, tp, tm, dt) in built {
+            for (key, tp, dt) in built {
                 tbls_p.insert(key, tp);
-                tbls_m.insert(key, tm);
                 dtbls.insert(key, dt);
             }
+            let tbls_m = &st.tables;
+            let inv_2h = inv_h;
             let get_dtbl = |za: f64, zb: f64| -> &DiffGreenTable {
                 let qa = za.to_bits();
                 let qb = zb.to_bits();
@@ -1116,7 +1174,17 @@ fn eval_dz_port_dp(
 
             if let (Some(panels), Some(q_panel)) = (&st.panels, &st.q_panel) {
                 // Exact lifted 3D surface-panel contraction: q_panel^T (dP_surf / dp) q_panel!
+                // Uses dense O(1) z-level lookup tables + precomputed `panel_cache.near_inv_r_4pi`
+                // so near pairs skip redundant `rect_pair_inv_r_3d` and far pairs evaluate `DiffGreenTable` directly.
                 let ns = panels.len();
+                let mut z_uniq: Vec<u64> = panels.iter().map(|p| p.z_eval.to_bits()).collect();
+                z_uniq.sort_unstable();
+                z_uniq.dedup();
+                let nz_u = z_uniq.len();
+                let p_z_idx: Vec<usize> = panels
+                    .iter()
+                    .map(|p| z_uniq.binary_search(&p.z_eval.to_bits()).unwrap_or(0))
+                    .collect();
                 let lookup_p = |za: f64, zb: f64| -> &RadialGreenTable {
                     let qa = za.to_bits();
                     let qb = zb.to_bits();
@@ -1129,32 +1197,133 @@ fn eval_dz_port_dp(
                     let key = if qa <= qb { (qa, qb) } else { (qb, qa) };
                     &tbls_m[&key]
                 };
+                let mut tbl_p_grid: Vec<&RadialGreenTable> = Vec::with_capacity(nz_u * nz_u);
+                let mut tbl_m_grid: Vec<&RadialGreenTable> = Vec::with_capacity(nz_u * nz_u);
+                let mut dt_grid: Vec<&DiffGreenTable> = Vec::with_capacity(nz_u * nz_u);
+                for &za in &z_uniq {
+                    let za_m = f64::from_bits(za);
+                    for &zb in &z_uniq {
+                        let zb_m = f64::from_bits(zb);
+                        tbl_p_grid.push(lookup_p(za_m, zb_m));
+                        tbl_m_grid.push(lookup_m(za_m, zb_m));
+                        dt_grid.push(get_dtbl(za_m, zb_m));
+                    }
+                }
+                let mut self_dp_cache: BTreeMap<(u8, u64, u64, u64, u64), Complex64> =
+                    BTreeMap::new();
+                let mut diag_dp = Vec::with_capacity(ns);
+                for i in 0..ns {
+                    let pi = &panels[i];
+                    let zi = p_z_idx[i];
+                    let ftag = if pi.face == PanelFace::Horizontal {
+                        0u8
+                    } else {
+                        1u8
+                    };
+                    let key = (
+                        ftag,
+                        pi.z_eval.to_bits(),
+                        pi.du.to_bits(),
+                        pi.dv.to_bits(),
+                        pi.wire_radius.to_bits(),
+                    );
+                    let dpii = *self_dp_cache.entry(key).or_insert_with(|| {
+                        let vp_ii =
+                            surface_panel_self_potential(pi, tbl_p_grid[zi * nz_u + zi], h_scale);
+                        let vm_ii =
+                            surface_panel_self_potential(pi, tbl_m_grid[zi * nz_u + zi], h_scale);
+                        (vp_ii - vm_ii) * inv_2h
+                    });
+                    diag_dp.push(dpii);
+                }
+                let cache_opt = model.panel_cache.as_ref().filter(|c| c.panels.len() == ns);
                 let p_contrib: CMat = (0..ns)
                     .into_par_iter()
                     .map(|i| {
                         let mut loc = CMat::zeros(np);
                         let pi = &panels[i];
-                        let vp_ii = surface_panel_self_potential(
-                            pi,
-                            lookup_p(pi.z_eval, pi.z_eval),
-                            h_scale,
-                        );
-                        let vm_ii = surface_panel_self_potential(
-                            pi,
-                            lookup_m(pi.z_eval, pi.z_eval),
-                            h_scale,
-                        );
-                        let dpii = (vp_ii - vm_ii) * inv_2h;
+                        let zi = p_z_idx[i];
+                        let dpii = diag_dp[i];
                         if dpii.norm() > 0.0 {
                             accumulate_diag_p(&mut loc, q_panel, i, st.inv_jw * dpii);
                         }
-                        for k in (i + 1)..ns {
-                            let pk = &panels[k];
-                            let vp_ik = surface_panel_mutual_potential(pi, pk, &lookup_p, h_scale);
-                            let vm_ik = surface_panel_mutual_potential(pi, pk, &lookup_m, h_scale);
-                            let dpik = (vp_ik - vm_ik) * inv_2h;
-                            if dpik.norm() > 0.0 {
-                                accumulate_sym_p(&mut loc, q_panel, i, k, st.inv_jw * dpik);
+                        if let Some(cache) = cache_opt {
+                            let near_row = &cache.near_inv_r_4pi[i];
+                            let mut near_cursor = 0usize;
+                            for k in (i + 1)..ns {
+                                let pk = &panels[k];
+                                let zk = p_z_idx[k];
+                                let dpik = if near_cursor < near_row.len()
+                                    && near_row[near_cursor].0 == k
+                                {
+                                    let inv_r_4pi = near_row[near_cursor].1;
+                                    near_cursor += 1;
+                                    let tp_ab = tbl_p_grid[zi * nz_u + zk];
+                                    let tp_aa = tbl_p_grid[zi * nz_u + zi];
+                                    let tp_bb = tbl_p_grid[zk * nz_u + zk];
+                                    let tm_ab = tbl_m_grid[zi * nz_u + zk];
+                                    let tm_aa = tbl_m_grid[zi * nz_u + zi];
+                                    let tm_bb = tbl_m_grid[zk * nz_u + zk];
+                                    let vp_ik = surface_panel_mutual_potential_cached(
+                                        pi,
+                                        pk,
+                                        Some(inv_r_4pi),
+                                        &|za, zb| {
+                                            if za.to_bits() == pi.z_eval.to_bits()
+                                                && zb.to_bits() == pk.z_eval.to_bits()
+                                            {
+                                                tp_ab
+                                            } else if za.to_bits() == pi.z_eval.to_bits()
+                                                && zb.to_bits() == pi.z_eval.to_bits()
+                                            {
+                                                tp_aa
+                                            } else {
+                                                tp_bb
+                                            }
+                                        },
+                                        h_scale,
+                                    );
+                                    let vm_ik = surface_panel_mutual_potential_cached(
+                                        pi,
+                                        pk,
+                                        Some(inv_r_4pi),
+                                        &|za, zb| {
+                                            if za.to_bits() == pi.z_eval.to_bits()
+                                                && zb.to_bits() == pk.z_eval.to_bits()
+                                            {
+                                                tm_ab
+                                            } else if za.to_bits() == pi.z_eval.to_bits()
+                                                && zb.to_bits() == pi.z_eval.to_bits()
+                                            {
+                                                tm_aa
+                                            } else {
+                                                tm_bb
+                                            }
+                                        },
+                                        h_scale,
+                                    );
+                                    (vp_ik - vm_ik) * inv_2h
+                                } else {
+                                    let dt = dt_grid[zi * nz_u + zk];
+                                    let rho_c = (pi.center[0] - pk.center[0])
+                                        .hypot(pi.center[1] - pk.center[1]);
+                                    dt.eval_gq(rho_c.max(dt.rho_min))
+                                };
+                                if dpik.norm() > 0.0 {
+                                    accumulate_sym_p(&mut loc, q_panel, i, k, st.inv_jw * dpik);
+                                }
+                            }
+                        } else {
+                            for k in (i + 1)..ns {
+                                let pk = &panels[k];
+                                let vp_ik =
+                                    surface_panel_mutual_potential(pi, pk, &lookup_p, h_scale);
+                                let vm_ik =
+                                    surface_panel_mutual_potential(pi, pk, &lookup_m, h_scale);
+                                let dpik = (vp_ik - vm_ik) * inv_2h;
+                                if dpik.norm() > 0.0 {
+                                    accumulate_sym_p(&mut loc, q_panel, i, k, st.inv_jw * dpik);
+                                }
                             }
                         }
                         loc
@@ -1214,7 +1383,7 @@ fn eval_dz_port_dp(
                             let nk = &model.nodes[k];
                             let dt = get_dtbl(ni.pos[2], nk.pos[2]);
                             let dpik = eval_diff_panel_mutual(
-                                ni, nk, aspect_i, dt, &tbls_p, &tbls_m, inv_2h, h_scale, full_wave,
+                                ni, nk, aspect_i, dt, &tbls_p, tbls_m, inv_2h, h_scale, full_wave,
                             );
                             if dpik.norm() > 0.0 {
                                 accumulate_sym_p(&mut loc, &st.q_node, i, k, st.inv_jw * dpik);
@@ -1927,7 +2096,7 @@ fn eval_diff_panel_mutual(
 // Topology-Invariant Geometry & Stackup Perturbations
 // ============================================================================
 
-fn find_conductor_idx(scene: &Scene, name: &str) -> Result<usize> {
+pub(crate) fn find_conductor_idx(scene: &Scene, name: &str) -> Result<usize> {
     scene
         .stackup
         .conductor_index(name)
@@ -1948,7 +2117,91 @@ fn find_dielectric_idx(stackup: &rustemx_stack::Stackup, name: &str) -> Result<u
         })
 }
 
-fn perturb_stackup_for_param(
+/// Updates dielectric layer `di` thickness to `new_thick_nm`, shifting layers above it by
+/// `delta_nm` and scaling embedded conductors strictly inside `(z_bottom_nm, z_top_nm)` proportionally.
+pub(crate) fn apply_dielectric_thickness_nm(
+    stackup: &mut rustemx_stack::Stackup,
+    di: usize,
+    new_thick_nm: i64,
+) {
+    let old_bot = stackup.dielectrics[di].z_bottom_nm;
+    let old_top = stackup.dielectrics[di].z_top_nm;
+    let old_t = (old_top - old_bot).max(1);
+    let new_t = new_thick_nm.max(10);
+    let delta = new_t - old_t;
+    let new_top = old_bot + new_t;
+    stackup.dielectrics[di].z_top_nm = new_top;
+    for (idx, d) in stackup.dielectrics.iter_mut().enumerate() {
+        if idx != di && d.z_bottom_nm >= old_top {
+            d.z_bottom_nm += delta;
+            d.z_top_nm += delta;
+        }
+    }
+    let scale = (new_t as f64) / (old_t as f64);
+    for c in &mut stackup.conductors {
+        if c.z_bottom_nm >= old_top {
+            c.z_bottom_nm += delta;
+        } else if c.z_bottom_nm > old_bot && c.z_bottom_nm < old_top {
+            let rel = (c.z_bottom_nm - old_bot) as f64;
+            let shifted = old_bot + (rel * scale).round() as i64;
+            c.z_bottom_nm = shifted.min((new_top - c.thickness_nm).max(old_bot));
+        }
+    }
+}
+
+fn perturb_stackup_forward_for_param(
+    stackup: &rustemx_stack::Stackup,
+    kind: &AdjointParamKind,
+) -> Result<(rustemx_stack::Stackup, f64)> {
+    let mut sp = stackup.clone();
+    match kind {
+        AdjointParamKind::StackupEpsR { dielectric } => {
+            let idx = find_dielectric_idx(stackup, dielectric)?;
+            let h = 1.0e-6_f64;
+            match &mut sp.dielectrics[idx].model {
+                DielectricModel::Constant { eps_r, .. } => *eps_r = (*eps_r + h).max(1.0),
+                DielectricModel::DjordjevicSarkar { eps_r_ref, .. } => {
+                    *eps_r_ref = (*eps_r_ref + h).max(1.0);
+                }
+            }
+            Ok((sp, h))
+        }
+        AdjointParamKind::StackupTanDelta { dielectric } => {
+            let idx = find_dielectric_idx(stackup, dielectric)?;
+            let h = 1.0e-6_f64;
+            match &mut sp.dielectrics[idx].model {
+                DielectricModel::Constant { tan_delta, .. } => {
+                    *tan_delta = (*tan_delta + h).max(0.0)
+                }
+                DielectricModel::DjordjevicSarkar { tan_delta_ref, .. } => {
+                    *tan_delta_ref = (*tan_delta_ref + h).max(0.0);
+                }
+            }
+            Ok((sp, h))
+        }
+        AdjointParamKind::StackupSigma { dielectric } => {
+            let idx = find_dielectric_idx(stackup, dielectric)?;
+            let base_sig = match &stackup.dielectrics[idx].model {
+                DielectricModel::Constant { sigma_s_per_m, .. }
+                | DielectricModel::DjordjevicSarkar { sigma_s_per_m, .. } => *sigma_s_per_m,
+            };
+            let h = (base_sig * 1.0e-5).max(1.0e-5);
+            match &mut sp.dielectrics[idx].model {
+                DielectricModel::Constant { sigma_s_per_m, .. }
+                | DielectricModel::DjordjevicSarkar { sigma_s_per_m, .. } => {
+                    *sigma_s_per_m = (*sigma_s_per_m + h).max(0.0);
+                }
+            }
+            Ok((sp, h))
+        }
+        _ => Err(SolverError::Coded {
+            code: "EMX_ADJOINT_PARAM",
+            message: "not a dielectric stackup parameter".into(),
+        }),
+    }
+}
+
+pub(crate) fn perturb_stackup_for_param(
     stackup: &rustemx_stack::Stackup,
     kind: &AdjointParamKind,
 ) -> Result<(rustemx_stack::Stackup, rustemx_stack::Stackup, f64)> {
@@ -2023,6 +2276,7 @@ fn build_geom_perturbation(
         AdjointParamKind::StackupEpsR { .. }
         | AdjointParamKind::StackupTanDelta { .. }
         | AdjointParamKind::StackupSigma { .. }
+        | AdjointParamKind::StackupThickness { .. }
         | AdjointParamKind::ConductorRoughness { .. }
         | AdjointParamKind::ConductorSigma { .. }
         | AdjointParamKind::ConductorThickness { .. } => Ok(None),
@@ -2485,10 +2739,25 @@ fn refresh_perturbed_branches(
 
 fn build_fd_perturbed_pair(
     scene: &Scene,
+    cfg: &SolveConfig,
     model: &PeecModel,
     kind: &AdjointParamKind,
 ) -> Result<(Scene, Scene, PeecModel, PeecModel, f64)> {
     match kind {
+        AdjointParamKind::StackupThickness { dielectric } => {
+            let di = find_dielectric_idx(&scene.stackup, dielectric)?;
+            let d = &scene.stackup.dielectrics[di];
+            let t0_nm = d.z_top_nm - d.z_bottom_nm;
+            let h_nm = ((t0_nm as f64) * 2.0e-4).round().max(1.0) as i64;
+            let h = (h_nm as f64) * NM_TO_M;
+            let mut sc_p = scene.clone();
+            let mut sc_m = scene.clone();
+            apply_dielectric_thickness_nm(&mut sc_p.stackup, di, t0_nm + h_nm);
+            apply_dielectric_thickness_nm(&mut sc_m.stackup, di, (t0_nm - h_nm).max(10));
+            let mod_p = build_peec_model(&sc_p, cfg)?;
+            let mod_m = build_peec_model(&sc_m, cfg)?;
+            Ok((sc_p, sc_m, mod_p, mod_m, h))
+        }
         AdjointParamKind::StackupEpsR { .. }
         | AdjointParamKind::StackupTanDelta { .. }
         | AdjointParamKind::StackupSigma { .. } => {
@@ -2671,7 +2940,7 @@ pub fn chain_rule_ds_from_dz(s: &CMat, dz: &CMat, z0: &[f64]) -> CMat {
     ds
 }
 
-fn extract_zdd_and_dzdd(z: &CMat, dz: &CMat) -> (Complex64, Complex64) {
+pub(crate) fn extract_zdd_and_dzdd(z: &CMat, dz: &CMat) -> (Complex64, Complex64) {
     if z.n == 1 {
         (z.get(0, 0), dz.get(0, 0))
     } else {
@@ -2681,7 +2950,7 @@ fn extract_zdd_and_dzdd(z: &CMat, dz: &CMat) -> (Complex64, Complex64) {
     }
 }
 
-fn chain_rule_tline_2port(s: &CMat, ds: &CMat, z0: f64) -> (f64, f64) {
+pub(crate) fn chain_rule_tline_2port(s: &CMat, ds: &CMat, z0: f64) -> (f64, f64) {
     let s11 = s.get(0, 0);
     let s12 = s.get(0, 1);
     let s21 = s.get(1, 0);
@@ -2915,6 +3184,7 @@ mod tests {
                 f_stop_hz: 28.0e9,
                 num_points: 3,
                 adaptive_afs: false,
+                explicit_freqs_hz: None,
             },
             ..SolveConfig::default()
         };
@@ -2994,6 +3264,7 @@ mod tests {
                 f_stop_hz: 20.0e9,
                 num_points: 5,
                 adaptive_afs: false,
+                explicit_freqs_hz: None,
             },
             ..SolveConfig::default()
         };
@@ -3059,6 +3330,7 @@ mod tests {
                 f_stop_hz: 35.0e9,
                 num_points: 7,
                 adaptive_afs: false,
+                explicit_freqs_hz: None,
             },
             ..SolveConfig::default()
         };

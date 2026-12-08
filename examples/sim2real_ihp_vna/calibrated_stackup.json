@@ -1,0 +1,425 @@
+{
+  "schema": "rustemx.stackup.v1",
+  "name": "ihp-sg13g2",
+  "domain": "ic",
+  "bottom_boundary": "perfect_electric_conductor",
+  "top_boundary": "open_half_space",
+  "dielectrics": [
+    {
+      "name": "SiSubstrate",
+      "z_bottom_nm": -200000,
+      "z_top_nm": 0,
+      "model": {
+        "kind": "constant",
+        "eps_r": 11.9,
+        "tan_delta": 0.0,
+        "sigma_s_per_m": 9.053551910956866
+      }
+    },
+    {
+      "name": "SiO2",
+      "z_bottom_nm": 0,
+      "z_top_nm": 15514,
+      "model": {
+        "kind": "constant",
+        "eps_r": 5.2737498679950505,
+        "tan_delta": 0.004079999999999999,
+        "sigma_s_per_m": 0.0
+      }
+    },
+    {
+      "name": "Passivation",
+      "z_bottom_nm": 15514,
+      "z_top_nm": 15914,
+      "model": {
+        "kind": "constant",
+        "eps_r": 6.6,
+        "tan_delta": 0.001,
+        "sigma_s_per_m": 0.0
+      }
+    },
+    {
+      "name": "Air",
+      "z_bottom_nm": 15914,
+      "z_top_nm": 499784,
+      "model": {
+        "kind": "constant",
+        "eps_r": 1.0,
+        "tan_delta": 0.0,
+        "sigma_s_per_m": 0.0
+      }
+    }
+  ],
+  "conductors": [
+    {
+      "name": "GatPoly",
+      "role": "poly_or_diff",
+      "z_bottom_nm": 395,
+      "thickness_nm": 160,
+      "sigma_s_per_m": 892857.1,
+      "roughness": {
+        "kind": "smooth"
+      },
+      "gds_drawing": [
+        {
+          "layer": 5,
+          "datatype": 0
+        }
+      ],
+      "gds_label": [
+        {
+          "layer": 5,
+          "datatype": 1
+        },
+        {
+          "layer": 5,
+          "datatype": 2
+        }
+      ],
+      "kicad_name": null
+    },
+    {
+      "name": "Metal1",
+      "role": "signal",
+      "z_bottom_nm": 1026,
+      "thickness_nm": 420,
+      "sigma_s_per_m": 21645020.0,
+      "roughness": {
+        "kind": "smooth"
+      },
+      "gds_drawing": [
+        {
+          "layer": 8,
+          "datatype": 0
+        }
+      ],
+      "gds_label": [
+        {
+          "layer": 8,
+          "datatype": 1
+        },
+        {
+          "layer": 8,
+          "datatype": 2
+        },
+        {
+          "layer": 8,
+          "datatype": 25
+        }
+      ],
+      "kicad_name": null
+    },
+    {
+      "name": "Metal2",
+      "role": "signal",
+      "z_bottom_nm": 1973,
+      "thickness_nm": 490,
+      "sigma_s_per_m": 23191090.0,
+      "roughness": {
+        "kind": "smooth"
+      },
+      "gds_drawing": [
+        {
+          "layer": 10,
+          "datatype": 0
+        }
+      ],
+      "gds_label": [
+        {
+          "layer": 10,
+          "datatype": 1
+        },
+        {
+          "layer": 10,
+          "datatype": 2
+        },
+        {
+          "layer": 10,
+          "datatype": 25
+        }
+      ],
+      "kicad_name": null
+    },
+    {
+      "name": "Metal3",
+      "role": "signal",
+      "z_bottom_nm": 2988,
+      "thickness_nm": 490,
+      "sigma_s_per_m": 23191090.0,
+      "roughness": {
+        "kind": "smooth"
+      },
+      "gds_drawing": [
+        {
+          "layer": 30,
+          "datatype": 0
+        }
+      ],
+      "gds_label": [
+        {
+          "layer": 30,
+          "datatype": 1
+        },
+        {
+          "layer": 30,
+          "datatype": 2
+        },
+        {
+          "layer": 30,
+          "datatype": 25
+        }
+      ],
+      "kicad_name": null
+    },
+    {
+      "name": "Metal4",
+      "role": "signal",
+      "z_bottom_nm": 4004,
+      "thickness_nm": 490,
+      "sigma_s_per_m": 23191090.0,
+      "roughness": {
+        "kind": "smooth"
+      },
+      "gds_drawing": [
+        {
+          "layer": 50,
+          "datatype": 0
+        }
+      ],
+      "gds_label": [
+        {
+          "layer": 50,
+          "datatype": 1
+        },
+        {
+          "layer": 50,
+          "datatype": 2
+        },
+        {
+          "layer": 50,
+          "datatype": 25
+        }
+      ],
+      "kicad_name": null
+    },
+    {
+      "name": "Metal5",
+      "role": "signal",
+      "z_bottom_nm": 5020,
+      "thickness_nm": 490,
+      "sigma_s_per_m": 23191090.0,
+      "roughness": {
+        "kind": "smooth"
+      },
+      "gds_drawing": [
+        {
+          "layer": 67,
+          "datatype": 0
+        }
+      ],
+      "gds_label": [
+        {
+          "layer": 67,
+          "datatype": 1
+        },
+        {
+          "layer": 67,
+          "datatype": 2
+        },
+        {
+          "layer": 67,
+          "datatype": 25
+        }
+      ],
+      "kicad_name": null
+    },
+    {
+      "name": "MIM",
+      "role": "mim_plate",
+      "z_bottom_nm": 5527,
+      "thickness_nm": 150,
+      "sigma_s_per_m": 6666667.0,
+      "roughness": {
+        "kind": "smooth"
+      },
+      "gds_drawing": [
+        {
+          "layer": 36,
+          "datatype": 0
+        }
+      ],
+      "gds_label": [],
+      "kicad_name": null
+    },
+    {
+      "name": "TopMetal1",
+      "role": "signal",
+      "z_bottom_nm": 6342,
+      "thickness_nm": 2000,
+      "sigma_s_per_m": 27777780.0,
+      "roughness": {
+        "kind": "smooth"
+      },
+      "gds_drawing": [
+        {
+          "layer": 126,
+          "datatype": 0
+        }
+      ],
+      "gds_label": [
+        {
+          "layer": 126,
+          "datatype": 1
+        },
+        {
+          "layer": 126,
+          "datatype": 2
+        },
+        {
+          "layer": 126,
+          "datatype": 25
+        }
+      ],
+      "kicad_name": null
+    },
+    {
+      "name": "TopMetal2",
+      "role": "signal",
+      "z_bottom_nm": 11076,
+      "thickness_nm": 2979,
+      "sigma_s_per_m": 30303030.0,
+      "roughness": {
+        "kind": "hammerstad_jensen",
+        "rq_um": 0.01
+      },
+      "gds_drawing": [
+        {
+          "layer": 134,
+          "datatype": 0
+        }
+      ],
+      "gds_label": [
+        {
+          "layer": 134,
+          "datatype": 1
+        },
+        {
+          "layer": 134,
+          "datatype": 2
+        },
+        {
+          "layer": 134,
+          "datatype": 25
+        }
+      ],
+      "kicad_name": null
+    }
+  ],
+  "vias": [
+    {
+      "name": "Via1",
+      "lower_layer": "Metal1",
+      "upper_layer": "Metal2",
+      "z_bottom_nm": 1460,
+      "thickness_nm": 540,
+      "sigma_s_per_m": 1660000.0,
+      "resistance_ohm_per_cut": 9.0,
+      "gds_cut": [
+        {
+          "layer": 19,
+          "datatype": 0
+        }
+      ]
+    },
+    {
+      "name": "Via2",
+      "lower_layer": "Metal2",
+      "upper_layer": "Metal3",
+      "z_bottom_nm": 2490,
+      "thickness_nm": 540,
+      "sigma_s_per_m": 1660000.0,
+      "resistance_ohm_per_cut": 9.0,
+      "gds_cut": [
+        {
+          "layer": 29,
+          "datatype": 0
+        }
+      ]
+    },
+    {
+      "name": "Via3",
+      "lower_layer": "Metal3",
+      "upper_layer": "Metal4",
+      "z_bottom_nm": 3520,
+      "thickness_nm": 540,
+      "sigma_s_per_m": 1660000.0,
+      "resistance_ohm_per_cut": 9.0,
+      "gds_cut": [
+        {
+          "layer": 49,
+          "datatype": 0
+        }
+      ]
+    },
+    {
+      "name": "Via4",
+      "lower_layer": "Metal4",
+      "upper_layer": "Metal5",
+      "z_bottom_nm": 4550,
+      "thickness_nm": 540,
+      "sigma_s_per_m": 1660000.0,
+      "resistance_ohm_per_cut": 9.0,
+      "gds_cut": [
+        {
+          "layer": 66,
+          "datatype": 0
+        }
+      ]
+    },
+    {
+      "name": "Vmim",
+      "lower_layer": "MIM",
+      "upper_layer": "TopMetal1",
+      "z_bottom_nm": 5754,
+      "thickness_nm": 676,
+      "sigma_s_per_m": 1740000.0,
+      "resistance_ohm_per_cut": 2.2,
+      "gds_cut": [
+        {
+          "layer": 129,
+          "datatype": 0
+        }
+      ]
+    },
+    {
+      "name": "TopVia1",
+      "lower_layer": "Metal5",
+      "upper_layer": "TopMetal1",
+      "z_bottom_nm": 5580,
+      "thickness_nm": 850,
+      "sigma_s_per_m": 2190000.0,
+      "resistance_ohm_per_cut": 2.2,
+      "gds_cut": [
+        {
+          "layer": 125,
+          "datatype": 0
+        }
+      ]
+    },
+    {
+      "name": "TopVia2",
+      "lower_layer": "TopMetal1",
+      "upper_layer": "TopMetal2",
+      "z_bottom_nm": 8430,
+      "thickness_nm": 2800,
+      "sigma_s_per_m": 3140000.0,
+      "resistance_ohm_per_cut": 1.1,
+      "gds_cut": [
+        {
+          "layer": 133,
+          "datatype": 0
+        }
+      ]
+    }
+  ]
+}

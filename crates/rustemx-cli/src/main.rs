@@ -21,9 +21,11 @@ use rustemx_network::{
     vector_fit_network, verify_physical_invariants, write_touchstone_file,
 };
 use rustemx_solver::{
-    AdjointParamSpec, ExecutionDeviceInfo, FdVerificationEntry, FrequencySweep,
+    AdjointParamSpec, CalibrateConfig, CalibrateParamSpec, CalibratedParamSummary,
+    ExecutionDeviceInfo, FdVerificationEntry, FrequencySweep, LinearSolverMode,
     ParamGradientReport, SolveConfig, SolverTier, build_peec_model, build_rwg_current_overlay,
-    build_rwg_mpie_mesh, solve_peec, solve_scene, solve_with_adjoint, verify_adjoint_vs_fd,
+    build_rwg_mpie_mesh, calibrate_scene, solve_peec, solve_scene, solve_with_adjoint,
+    verify_adjoint_vs_fd,
 };
 use rustemx_stack::{Stackup, preset_stackup};
 use serde::Serialize;
@@ -100,6 +102,24 @@ impl From<CliTier> for SolverTier {
             CliTier::Auto => Self::Auto,
             CliTier::Peec => Self::Peec,
             CliTier::FullWave => Self::FullWave,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+enum CliLinearMode {
+    #[default]
+    Auto,
+    DenseLu,
+    IterativeFast,
+}
+
+impl From<CliLinearMode> for LinearSolverMode {
+    fn from(value: CliLinearMode) -> Self {
+        match value {
+            CliLinearMode::Auto => Self::Auto,
+            CliLinearMode::DenseLu => Self::DenseLu,
+            CliLinearMode::IterativeFast => Self::IterativeFast,
         }
     }
 }
@@ -204,6 +224,7 @@ enum Commands {
     },
 
     /// Apply format-preserving parametric geometry edits to a KiCad `.kicad_pcb` file.
+    #[command(visible_alias = "backannotate")]
     KicadEdit {
         /// Input `.kicad_pcb` file.
         input: PathBuf,
@@ -249,9 +270,15 @@ enum Commands {
         /// Optional target mesh edge/segment length in micrometers.
         #[arg(long)]
         max_edge_um: Option<f64>,
-        /// Minimum dense matrix dimension before offloading to Apple Metal GPU (`default: 768`).
-        #[arg(long, default_value_t = 768)]
+        /// Minimum dense matrix dimension before offloading to Apple Metal GPU (`default: 1500`).
+        #[arg(long, default_value_t = 1500)]
         gpu_crossover: usize,
+        /// Unknown count above which `auto` switches to matrix-free stratified 2D pFFT (`default: 2500`).
+        #[arg(long, default_value_t = 2500)]
+        iterative_threshold: usize,
+        /// Linear algebra solver mode (`auto`, `dense-lu`, `iterative-fast`).
+        #[arg(long, value_enum, default_value_t = CliLinearMode::Auto)]
+        linear_mode: CliLinearMode,
         /// Output Touchstone `.sNp` file path.
         #[arg(long)]
         out: Option<PathBuf>,
@@ -338,6 +365,52 @@ enum Commands {
         /// Input Touchstone `.sNp` file.
         input: PathBuf,
     },
+
+    /// Calibrate stackup/material/geometry parameters against measured VNA or foundry Touchstone
+    /// S-parameters via adjoint-driven bounded L-BFGS-B with train/holdout frequency splitting.
+    Calibrate {
+        /// Input `.gds`, `.gds.gz`, `.kicad_pcb`, or `.scene.json` file.
+        input: PathBuf,
+        /// Target measured or foundry reference Touchstone `.sNp` file.
+        #[arg(long)]
+        target: PathBuf,
+        /// Bounded calibration parameter spec JSON (`rustemx.calibrate.v1`).
+        #[arg(long)]
+        params: PathBuf,
+        /// Stackup preset name or path to nominal custom stackup JSON.
+        #[arg(long)]
+        stackup: Option<String>,
+        /// Optional external port map JSON (`rustemx.ports.v1`).
+        #[arg(long)]
+        ports: Option<PathBuf>,
+        /// Optional ROI halo in micrometers around ports/signal nets.
+        #[arg(long)]
+        roi_halo_um: Option<f64>,
+        /// Solver tier (`peec`, `full-wave`, or `auto`).
+        #[arg(long, value_enum, default_value_t = CliTier::FullWave)]
+        tier: CliTier,
+        /// Optional target mesh edge/segment length in micrometers.
+        #[arg(long)]
+        max_edge_um: Option<f64>,
+        /// Maximum bounded L-BFGS-B iterations (`default: 25`).
+        #[arg(long, default_value_t = 25)]
+        max_iters: usize,
+        /// Periodic holdout frequency stride (`default: 3`; `0` disables automatic holdout).
+        #[arg(long, default_value_t = 3)]
+        holdout_every: usize,
+        /// Optional comma-separated 0-based target frequency indices reserved for blind holdout.
+        #[arg(long)]
+        holdout_indices: Option<String>,
+        /// Smooth Huber loss threshold (`0.0` = pure L2).
+        #[arg(long, default_value_t = 0.15)]
+        huber_delta: f64,
+        /// Output calibrated stackup JSON file path.
+        #[arg(long)]
+        out_stackup: PathBuf,
+        /// Optional output calibrated scene JSON file path.
+        #[arg(long)]
+        out_scene: Option<PathBuf>,
+    },
 }
 
 /// Deterministic `rusteda.v1` JSON output envelope.
@@ -393,6 +466,10 @@ struct FitPayload {
     rms_error_db: f64,
     max_broadband_sv: f64,
     passive: bool,
+    hamiltonian_passive: bool,
+    imag_eig_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sparse_grid_warning: Option<String>,
     out_spice: String,
 }
 
@@ -451,6 +528,24 @@ struct KicadEditPayload {
     bytes_before: usize,
     bytes_after: usize,
     out_path: String,
+}
+
+#[derive(Debug, Serialize)]
+struct CalibratePayload {
+    scene_name: String,
+    converged: bool,
+    iterations: usize,
+    train_frequencies: usize,
+    holdout_frequencies: usize,
+    train_rms_before: f64,
+    train_rms_after: f64,
+    holdout_rms_before: f64,
+    holdout_rms_after: f64,
+    holdout_rms_reduction_pct: f64,
+    out_stackup: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    out_scene: Option<String>,
+    parameters: Vec<CalibratedParamSummary>,
 }
 
 fn load_stackup_arg(arg: &str) -> Result<Stackup, (String, String)> {
@@ -741,7 +836,8 @@ fn main() -> ExitCode {
                 Ok(model)
             }) {
                 Ok(model) => {
-                    let passive = model.max_broadband_sv <= 1.0 + rustemx_network::PASSIVITY_TOL;
+                    let passive = model.max_broadband_sv <= 1.0 + rustemx_network::PASSIVITY_TOL
+                        && model.hamiltonian_passive;
                     let dev = ExecutionDeviceInfo::resolve(device_choice, poles, 768);
                     let wall_ms = cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3);
                     let payload = FitPayload {
@@ -751,6 +847,9 @@ fn main() -> ExitCode {
                         rms_error_db: 20.0 * model.rms_error.max(1.0e-15).log10(),
                         max_broadband_sv: model.max_broadband_sv,
                         passive,
+                        hamiltonian_passive: model.hamiltonian_passive,
+                        imag_eig_count: model.imag_eig_count,
+                        sparse_grid_warning: model.sparse_grid_warning.clone(),
                         out_spice: out_spice.display().to_string(),
                     };
                     if cli.format == OutputFormat::Json {
@@ -766,12 +865,14 @@ fn main() -> ExitCode {
                         });
                     } else if !cli.quiet {
                         println!(
-                            "vector-fit {} -> {} ({} poles, rms={:.2} dB, max_sv={:.8})",
+                            "vector-fit {} -> {} ({} poles, rms={:.2} dB, max_sv={:.8}, hamiltonian_passive={}, imag_eigs={})",
                             input.display(),
                             payload.out_spice,
                             payload.poles,
                             payload.rms_error_db,
-                            payload.max_broadband_sv
+                            payload.max_broadband_sv,
+                            payload.hamiltonian_passive,
+                            payload.imag_eig_count,
                         );
                     }
                     if passive {
@@ -850,6 +951,8 @@ fn main() -> ExitCode {
             afs,
             max_edge_um,
             gpu_crossover,
+            iterative_threshold,
+            linear_mode,
             out,
             v2,
             out_overlay,
@@ -890,16 +993,18 @@ fn main() -> ExitCode {
             };
             let solve_cfg = SolveConfig {
                 tier: tier.into(),
+                linear_mode: linear_mode.into(),
                 sweep: FrequencySweep {
                     f_start_hz: f_start_ghz * 1.0e9,
                     f_stop_hz: f_stop_ghz * 1.0e9,
                     num_points: points,
                     adaptive_afs: afs,
+                    explicit_freqs_hz: None,
                 },
                 mesh: mesh_cfg,
                 limits,
                 gpu_crossover_n: gpu_crossover,
-                ..SolveConfig::default()
+                iterative_threshold,
             };
             let solve_out = match solve_scene(&scene, &solve_cfg, device_choice) {
                 Ok(o) => o,
@@ -1141,6 +1246,7 @@ fn main() -> ExitCode {
                     f_stop_hz: freq_ghz * 1.0e9,
                     num_points: 1,
                     adaptive_afs: false,
+                    explicit_freqs_hz: None,
                 },
                 ..SolveConfig::default()
             };
@@ -1289,6 +1395,7 @@ fn main() -> ExitCode {
                     f_stop_hz: f_stop_ghz * 1.0e9,
                     num_points: points.max(1),
                     adaptive_afs: false,
+                    explicit_freqs_hz: None,
                 },
                 ..SolveConfig::default()
             };
@@ -1458,6 +1565,230 @@ fn main() -> ExitCode {
                     device_choice,
                     cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3),
                     "EMX_VERIFY_ERROR",
+                    &e.to_string(),
+                    ExitCode::from(2),
+                ),
+            }
+        }
+        Commands::Calibrate {
+            input,
+            target,
+            params,
+            stackup,
+            ports,
+            roi_halo_um,
+            tier,
+            max_edge_um,
+            max_iters,
+            holdout_every,
+            holdout_indices,
+            huber_delta,
+            out_stackup,
+            out_scene,
+        } => {
+            let limits = ResourceLimits::default();
+            let mut scene =
+                match load_scene_input(&input, stackup.as_deref(), None, ports.as_deref(), &limits)
+                {
+                    Ok(s) => s,
+                    Err((code, msg)) => {
+                        return fail_with(
+                            cli.format,
+                            "calibrate",
+                            device_choice,
+                            cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3),
+                            &code,
+                            &msg,
+                            ExitCode::from(2),
+                        );
+                    }
+                };
+            if let Some(halo_um) = roi_halo_um {
+                let halo_nm = (halo_um * 1_000.0).round() as i64;
+                scene = crop_scene_to_roi(&scene, &[], halo_nm);
+            }
+            let target_net = match read_touchstone_file(&target) {
+                Ok(n) => n,
+                Err(e) => {
+                    return fail_with(
+                        cli.format,
+                        "calibrate",
+                        device_choice,
+                        cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3),
+                        "EMX_TARGET_READ",
+                        &e.to_string(),
+                        ExitCode::from(2),
+                    );
+                }
+            };
+            let spec_text = match fs::read_to_string(&params) {
+                Ok(t) => t,
+                Err(e) => {
+                    return fail_with(
+                        cli.format,
+                        "calibrate",
+                        device_choice,
+                        cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3),
+                        "EMX_PARAMS_READ",
+                        &format!("failed to read {}: {e}", params.display()),
+                        ExitCode::from(2),
+                    );
+                }
+            };
+            let spec: CalibrateParamSpec = match serde_json::from_str(&spec_text) {
+                Ok(s) => s,
+                Err(e) => {
+                    return fail_with(
+                        cli.format,
+                        "calibrate",
+                        device_choice,
+                        cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3),
+                        "EMX_PARAMS_PARSE",
+                        &format!("failed to parse {}: {e}", params.display()),
+                        ExitCode::from(2),
+                    );
+                }
+            };
+            let parsed_holdout = match holdout_indices {
+                Some(ref s) => {
+                    let mut v = Vec::new();
+                    for tok in s.split(',').filter(|t| !t.trim().is_empty()) {
+                        match tok.trim().parse::<usize>() {
+                            Ok(idx) => v.push(idx),
+                            Err(e) => {
+                                return fail_with(
+                                    cli.format,
+                                    "calibrate",
+                                    device_choice,
+                                    cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3),
+                                    "EMX_CALIBRATE_ARG",
+                                    &format!("invalid holdout index '{tok}': {e}"),
+                                    ExitCode::from(2),
+                                );
+                            }
+                        }
+                    }
+                    Some(v)
+                }
+                None => None,
+            };
+            let mut solve_cfg = SolveConfig {
+                tier: tier.into(),
+                ..SolveConfig::default()
+            };
+            if let Some(edge_um) = max_edge_um {
+                solve_cfg.mesh.max_edge_m = edge_um * 1.0e-6;
+            }
+            let cal_cfg = CalibrateConfig {
+                solve: solve_cfg,
+                max_iters,
+                holdout_stride: holdout_every,
+                holdout_indices: parsed_holdout,
+                huber_delta,
+                ..CalibrateConfig::default()
+            };
+            match calibrate_scene(
+                &scene,
+                &target_net,
+                &spec.parameters,
+                &cal_cfg,
+                device_choice,
+            ) {
+                Ok(cal_out) => {
+                    if let Some(parent) = out_stackup.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                    }
+                    let stackup_json =
+                        match serde_json::to_string_pretty(&cal_out.calibrated_stackup) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                return fail_with(
+                                    cli.format,
+                                    "calibrate",
+                                    device_choice,
+                                    cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3),
+                                    "EMX_IO_ERROR",
+                                    &e.to_string(),
+                                    ExitCode::from(2),
+                                );
+                            }
+                        };
+                    if let Err(e) = fs::write(&out_stackup, stackup_json) {
+                        return fail_with(
+                            cli.format,
+                            "calibrate",
+                            device_choice,
+                            cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3),
+                            "EMX_IO_ERROR",
+                            &e.to_string(),
+                            ExitCode::from(2),
+                        );
+                    }
+                    if let Some(ref sc_path) = out_scene {
+                        if let Err(e) = cal_out.calibrated_scene.save_json(sc_path) {
+                            return fail_with(
+                                cli.format,
+                                "calibrate",
+                                device_choice,
+                                cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3),
+                                "EMX_IO_ERROR",
+                                &e.to_string(),
+                                ExitCode::from(2),
+                            );
+                        }
+                    }
+                    let wall_ms = cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3);
+                    let payload = CalibratePayload {
+                        scene_name: scene.name,
+                        converged: cal_out.converged,
+                        iterations: cal_out.iterations,
+                        train_frequencies: cal_out.train_freqs_hz.len(),
+                        holdout_frequencies: cal_out.holdout_freqs_hz.len(),
+                        train_rms_before: cal_out.train_rms_before,
+                        train_rms_after: cal_out.train_rms_after,
+                        holdout_rms_before: cal_out.holdout_rms_before,
+                        holdout_rms_after: cal_out.holdout_rms_after,
+                        holdout_rms_reduction_pct: cal_out.holdout_rms_reduction_pct,
+                        out_stackup: out_stackup.display().to_string(),
+                        out_scene: out_scene.map(|p| p.display().to_string()),
+                        parameters: cal_out.parameters,
+                    };
+                    if cli.format == OutputFormat::Json {
+                        emit_json(&Envelope {
+                            schema: "rusteda.v1",
+                            ok: cal_out.converged,
+                            status: if cal_out.converged {
+                                "ok"
+                            } else {
+                                "not_converged"
+                            },
+                            command: "calibrate",
+                            device: cal_out.device_info,
+                            wall_ms,
+                            payload: Some(payload),
+                            diagnostic: None,
+                        });
+                    } else if !cli.quiet {
+                        println!(
+                            "calibrate {} ({} iters): holdout RMS {:.5} -> {:.5} ({:.1}% reduction) -> {}",
+                            payload.scene_name,
+                            payload.iterations,
+                            payload.holdout_rms_before,
+                            payload.holdout_rms_after,
+                            payload.holdout_rms_reduction_pct,
+                            payload.out_stackup
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail_with(
+                    cli.format,
+                    "calibrate",
+                    device_choice,
+                    cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3),
+                    e.code(),
                     &e.to_string(),
                     ExitCode::from(2),
                 ),

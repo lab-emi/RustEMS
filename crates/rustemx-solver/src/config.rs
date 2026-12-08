@@ -45,11 +45,35 @@ pub struct FrequencySweep {
     /// Enable Adaptive Frequency Sampling (AFS) rational interpolation across broadband sweeps.
     #[serde(default)]
     pub adaptive_afs: bool,
+    /// Optional explicit non-uniform frequency grid in Hz (overrides `f_start..f_stop` when set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explicit_freqs_hz: Option<Vec<f64>>,
 }
 
 impl FrequencySweep {
     /// Expands the sweep into monotonically increasing frequencies in Hz.
     pub fn frequencies_hz(&self, limits: &ResourceLimits) -> Result<Vec<f64>> {
+        if let Some(ref explicit) = self.explicit_freqs_hz {
+            if explicit.is_empty() || explicit.iter().any(|&f| !f.is_finite() || f < 0.0) {
+                return Err(SolverError::Coded {
+                    code: "EMX_SWEEP_INVALID",
+                    message:
+                        "explicit frequency list is empty or contains non-finite/negative values"
+                            .into(),
+                });
+            }
+            if explicit.len() > limits.max_freq_points {
+                return Err(SolverError::Coded {
+                    code: "EMX_LIMIT_FREQ_POINTS",
+                    message: format!(
+                        "requested {} frequency points exceeds limit {}",
+                        explicit.len(),
+                        limits.max_freq_points
+                    ),
+                });
+            }
+            return Ok(explicit.clone());
+        }
         if !self.f_start_hz.is_finite()
             || !self.f_stop_hz.is_finite()
             || self.f_start_hz < 0.0
@@ -83,6 +107,11 @@ impl FrequencySweep {
     }
 }
 
+/// Default unknown count threshold above which `LinearSolverMode::Auto` switches to stratified 2D pFFT.
+const fn default_iterative_threshold() -> usize {
+    2_500
+}
+
 /// Top-level solver configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SolveConfig {
@@ -93,6 +122,10 @@ pub struct SolveConfig {
     pub limits: ResourceLimits,
     /// Minimum dense matrix dimension before offloading to Apple Metal GPU (`default: 768`).
     pub gpu_crossover_n: usize,
+    /// Unknown count above which `LinearSolverMode::Auto` activates matrix-free stratified 2D pFFT
+    /// + preconditioned restarted FGMRES(60) (`default: 2500`).
+    #[serde(default = "default_iterative_threshold")]
+    pub iterative_threshold: usize,
 }
 
 impl Default for SolveConfig {
@@ -105,10 +138,12 @@ impl Default for SolveConfig {
                 f_stop_hz: 30.0e9,
                 num_points: 30,
                 adaptive_afs: false,
+                explicit_freqs_hz: None,
             },
             mesh: MeshConfig::default(),
             limits: ResourceLimits::default(),
-            gpu_crossover_n: 768,
+            gpu_crossover_n: 1500,
+            iterative_threshold: default_iterative_threshold(),
         }
     }
 }

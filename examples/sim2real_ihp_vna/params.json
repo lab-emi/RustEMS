@@ -1,0 +1,47 @@
+{
+  "schema": "rustemx.calibrate.v1",
+  "parameters": [
+    {
+      "name": "sio2_eps_r",
+      "kind": "stackup_eps_r",
+      "dielectric": "SiO2",
+      "min": 3.0,
+      "max": 5.5
+    },
+    {
+      "name": "sio2_tan_delta",
+      "kind": "stackup_tan_delta",
+      "dielectric": "SiO2",
+      "min": 0.0001,
+      "max": 0.02
+    },
+    {
+      "name": "sio2_thickness_m",
+      "kind": "stackup_thickness",
+      "dielectric": "SiO2",
+      "min": 1.0e-5,
+      "max": 2.2e-5
+    },
+    {
+      "name": "tm2_thickness_m",
+      "kind": "conductor_thickness",
+      "conductor": "TopMetal2",
+      "min": 1.8e-6,
+      "max": 4.5e-6
+    },
+    {
+      "name": "tm2_rq_um",
+      "kind": "conductor_roughness",
+      "conductor": "TopMetal2",
+      "min": 0.01,
+      "max": 1.0
+    },
+    {
+      "name": "si_sigma_s_per_m",
+      "kind": "stackup_sigma",
+      "dielectric": "SiSubstrate",
+      "min": 0.2,
+      "max": 25.0
+    }
+  ]
+}

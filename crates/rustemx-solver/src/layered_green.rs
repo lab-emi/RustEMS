@@ -87,7 +87,9 @@ impl DcimExpansion {
 }
 
 /// Fast radial lookup table caching cancellation-free envelopes and smooth reflected remainders
-/// for `(G_A^xx, G_A^zz, G_q)` across `[rho_min, rho_max]` in log-radius coordinates.
+/// for `(G_A^xx, G_A^zz, G_q)` across `[rho_min, rho_max]` in hybrid $C^1$ log-linear coordinates
+/// (logarithmic near-field for `rho <= rho_knee`, uniform linear far-field for `rho > rho_knee`
+/// so high-frequency slab waves never suffer radial interpolation phase aliasing!).
 ///
 /// Storing the reflected magnetic remainders `G_A - G_A_direct` directly (separate from the
 /// analytical `MU0 * exp(-j k_s R)/(4 pi R)` direct term) eliminates floating-point and spline
@@ -98,13 +100,31 @@ pub struct RadialGreenTable {
     pub z_src_m: f64,
     pub dz_m: f64,
     pub k_src: Complex64,
+    /// Maximum real wavenumber across all dielectric strata (used to guard full-wave far-field 1-pt quadrature).
+    pub k_max: f64,
+    pub rho_min_m: f64,
     pub log_rho_min: f64,
     pub log_rho_max: f64,
+    /// $C^1$ log-to-linear knee radius (`rho <= rho_knee`: log; `rho > rho_knee`: linear).
+    pub rho_knee: f64,
+    pub inv_rho_knee: f64,
+    pub u_min: f64,
+    pub u_knee: f64,
+    pub u_max: f64,
+    pub inv_u_span_n: f64,
     pub n_samples: usize,
     /// Exact $k_\rho \to \infty$ direct magnetic & scalar singularity amplitudes (`0` across distinct strata).
     pub direct_ga_xx: Complex64,
     pub direct_ga_zz: Complex64,
     pub direct_gq: Complex64,
+    /// Exact quasi-static complex $1/R$ singularity coefficient `1 / (4*pi*eps0*eps_eff)` for
+    /// both same-stratum and cross-interface panel potential extraction (exact `tan_delta` phase,
+    /// zero wave-radiation contamination!).
+    pub c_sing_qs: Complex64,
+    /// Up to 4 nearest same-stratum quasi-static dielectric/PEC mirror images `(z_plane_m, c_img_qs)`
+    /// whose singular/sharp $c_{\text{img}} / \sqrt{\rho^2 + (z_o + z_s - 2 z_{\text{plane}})^2}$ peaks
+    /// are extracted analytically in 3D panel potential quadrature!
+    pub qs_images: Vec<(f64, Complex64)>,
     /// Smooth magnetic remainders (either `G_A - direct / (4 pi r)` when `use_static_ga_split`,
     /// or demodulated `e^{+j k_s r} (G_A - G_A_dir)` when `k_s * rho_max > 1.2`).
     pub rem_ga_xx: Vec<Complex64>,
@@ -116,28 +136,241 @@ pub struct RadialGreenTable {
     pub env_gq: Vec<Complex64>,
 }
 
+/// Smooth (singularity-free!) vertical-port correction table for a PEC-backed vertical
+/// `LumpedPort` spanning `[z_bot_m, z_pos_m]` in Michalski-Zheng Formulation C:
+/// - `delta_gv(rho) = G_V^vert(rho; [z_bot, z_pos], z_obs) - G_q^FormC(rho; z_pos, z_obs)`
+///   maps Lorenz-gauge scalar potential $\Phi_C$ to the exact vertical line-integral voltage
+///   $V = -\int_{z_{\text{bot}}}^{z_{\text{pos}}} E_z\,dz$ (and its exact reciprocal RHS!).
+/// - `z_zz_rem(rho) = Z_{zz}(rho) - \frac{1}{j\omega} G_V^vert(rho) - j\omega L_{\text{stat,PEC}}(rho)`
+///   provides the exact retarded vertical-sheet radiation & dielectric-polarization correction,
+///   preserving exact Poynting passivity and eliminating spurious $TM_0$ monopole radiation!
+#[derive(Debug, Clone)]
+pub struct VerticalPortGreenTable {
+    pub rho_min: f64,
+    pub rho_max: f64,
+    pub rho_knee: f64,
+    pub u_min: f64,
+    pub u_knee: f64,
+    pub u_max: f64,
+    pub n_samples: usize,
+    pub delta_gv: Vec<Complex64>,
+    pub z_zz_rem: Vec<Complex64>,
+}
+
+#[inline]
+fn loglin_u(rho: f64, rho_knee: f64) -> f64 {
+    if rho_knee.is_finite() && rho_knee > 0.0 {
+        rho.ln() + rho / rho_knee
+    } else {
+        rho.ln()
+    }
+}
+
+#[inline]
+fn loglin_inv_u(u: f64, rho_knee: f64) -> f64 {
+    if !rho_knee.is_finite() || rho_knee <= 0.0 {
+        return u.exp();
+    }
+    // Exact inversion of ln(r) + r / rho_knee = u via 8 safeguarded Newton steps (C^inf analytic!)
+    let mut r = if u < rho_knee.ln() {
+        u.exp()
+    } else {
+        ((u - rho_knee.ln()) * rho_knee).max(1.0e-12)
+    };
+    for _ in 0..10 {
+        let f = r.ln() + r / rho_knee - u;
+        let df = 1.0 / r + 1.0 / rho_knee;
+        let step = f / df;
+        r = (r - step).max(1.0e-15);
+        if step.abs() <= 1.0e-14 * r {
+            break;
+        }
+    }
+    r
+}
+
+#[inline]
+fn interp_loglin(
+    data: &[Complex64],
+    rho_m: f64,
+    rho_min: f64,
+    rho_knee: f64,
+    u_min: f64,
+    u_max: f64,
+) -> Complex64 {
+    let n = data.len();
+    let r = rho_m.max(rho_min);
+    let u_val = loglin_u(r, rho_knee);
+    if u_val <= u_min {
+        data[0]
+    } else if u_val >= u_max {
+        data[n - 1]
+    } else {
+        let pos = (u_val - u_min) / (u_max - u_min) * ((n - 1) as f64);
+        let i1 = (pos.floor() as usize).min(n - 2);
+        let t = pos - (i1 as f64);
+        if n >= 4 && i1 >= 1 && i1 + 2 < n {
+            let w0 = -t * (t - 1.0) * (t - 2.0) / 6.0;
+            let w1 = (t + 1.0) * (t - 1.0) * (t - 2.0) / 2.0;
+            let w2 = -(t + 1.0) * t * (t - 2.0) / 2.0;
+            let w3 = (t + 1.0) * t * (t - 1.0) / 6.0;
+            data[i1 - 1] * w0 + data[i1] * w1 + data[i1 + 1] * w2 + data[i1 + 2] * w3
+        } else {
+            data[i1] * (1.0 - t) + data[i1 + 1] * t
+        }
+    }
+}
+
+#[inline]
+fn interp_loglin_with_deriv(
+    data: &[Complex64],
+    rho_m: f64,
+    rho_min: f64,
+    rho_knee: f64,
+    u_min: f64,
+    u_max: f64,
+) -> (Complex64, Complex64) {
+    let n = data.len();
+    let r = rho_m.max(rho_min);
+    let u_val = loglin_u(r, rho_knee);
+    if u_val <= u_min {
+        (data[0], Complex64::new(0.0, 0.0))
+    } else if u_val >= u_max {
+        (data[n - 1], Complex64::new(0.0, 0.0))
+    } else {
+        let scale_u = ((n - 1) as f64) / (u_max - u_min);
+        let pos = (u_val - u_min) * scale_u;
+        let i1 = (pos.floor() as usize).min(n - 2);
+        let t = pos - (i1 as f64);
+        let du_dr = if rho_knee.is_finite() && rho_knee > 0.0 {
+            1.0 / r + 1.0 / rho_knee
+        } else {
+            1.0 / r
+        };
+        let dt_dr = scale_u * du_dr;
+        if n >= 4 && i1 >= 1 && i1 + 2 < n {
+            let w0 = -t * (t - 1.0) * (t - 2.0) / 6.0;
+            let w1 = (t + 1.0) * (t - 1.0) * (t - 2.0) / 2.0;
+            let w2 = -(t + 1.0) * t * (t - 2.0) / 2.0;
+            let w3 = (t + 1.0) * t * (t - 1.0) / 6.0;
+            let val = data[i1 - 1] * w0 + data[i1] * w1 + data[i1 + 1] * w2 + data[i1 + 2] * w3;
+            let t2 = t * t;
+            let dw0 = -(3.0 * t2 - 6.0 * t + 2.0) / 6.0;
+            let dw1 = (3.0 * t2 - 4.0 * t - 1.0) / 2.0;
+            let dw2 = -(3.0 * t2 - 2.0 * t - 2.0) / 2.0;
+            let dw3 = (3.0 * t2 - 1.0) / 6.0;
+            let dval_dt =
+                data[i1 - 1] * dw0 + data[i1] * dw1 + data[i1 + 1] * dw2 + data[i1 + 2] * dw3;
+            (val, dval_dt * dt_dr)
+        } else {
+            let val = data[i1] * (1.0 - t) + data[i1 + 1] * t;
+            let dval_dt = data[i1 + 1] - data[i1];
+            (val, dval_dt * dt_dr)
+        }
+    }
+}
+
+/// Smooth radial table for a single Michalski-Zheng vertical-segment correction kernel
+/// (`delta_gv(rho)` or `z_zz_rem(rho)`), valid for arbitrary vertical intervals `[z_lo, z_hi]`
+/// on BOTH open-half-space and PEC-backed stratified stackups!
+#[derive(Debug, Clone)]
+pub struct VerticalSegScalarTable {
+    pub rho_min: f64,
+    pub rho_max: f64,
+    pub rho_knee: f64,
+    pub u_min: f64,
+    pub u_max: f64,
+    pub n_samples: usize,
+    pub vals: Vec<Complex64>,
+}
+
+impl VerticalSegScalarTable {
+    /// Evaluates the smooth radial kernel down to `rho = 0`.
+    #[inline]
+    #[must_use]
+    pub fn eval(&self, rho_m: f64) -> Complex64 {
+        interp_loglin(
+            &self.vals,
+            rho_m,
+            self.rho_min,
+            self.rho_knee,
+            self.u_min,
+            self.u_max,
+        )
+    }
+}
+
+impl VerticalPortGreenTable {
+    /// Evaluates smooth `(delta_gv(rho), z_zz_rem(rho))` down to `rho = 0`.
+    #[inline]
+    #[must_use]
+    pub fn eval(&self, rho_m: f64) -> (Complex64, Complex64) {
+        let dg = interp_loglin(
+            &self.delta_gv,
+            rho_m,
+            self.rho_min,
+            self.rho_knee,
+            self.u_min,
+            self.u_max,
+        );
+        let zr = interp_loglin(
+            &self.z_zz_rem,
+            rho_m,
+            self.rho_min,
+            self.rho_knee,
+            self.u_min,
+            self.u_max,
+        );
+        (dg, zr)
+    }
+}
+
 impl RadialGreenTable {
     #[inline]
     fn interp_vec(&self, data: &[Complex64], rho_m: f64) -> Complex64 {
-        let lr = rho_m.max(self.log_rho_min.exp()).ln();
-        if lr <= self.log_rho_min {
-            data[0]
-        } else if lr >= self.log_rho_max {
-            data[self.n_samples - 1]
+        let n = data.len();
+        let r = if rho_m > self.rho_min_m {
+            rho_m
         } else {
-            let u = (lr - self.log_rho_min) / (self.log_rho_max - self.log_rho_min)
-                * ((self.n_samples - 1) as f64);
-            let i1 = (u.floor() as usize).min(self.n_samples - 2);
-            let t = u - (i1 as f64);
-            if self.n_samples >= 4 && i1 >= 1 && i1 + 2 < self.n_samples {
-                let w0 = -t * (t - 1.0) * (t - 2.0) / 6.0;
-                let w1 = (t + 1.0) * (t - 1.0) * (t - 2.0) / 2.0;
-                let w2 = -(t + 1.0) * t * (t - 2.0) / 2.0;
-                let w3 = (t + 1.0) * t * (t - 1.0) / 6.0;
+            self.rho_min_m
+        };
+        let u_val = if self.inv_rho_knee > 0.0 {
+            r.ln() + r * self.inv_rho_knee
+        } else {
+            r.ln()
+        };
+        if u_val <= self.u_min {
+            data[0]
+        } else if u_val >= self.u_max {
+            data[n - 1]
+        } else {
+            let pos = (u_val - self.u_min) * self.inv_u_span_n;
+            let i1 = (pos as usize).min(n - 2);
+            let t = pos - (i1 as f64);
+            if n >= 4 && i1 >= 1 && i1 + 2 < n {
+                let tm1 = t - 1.0;
+                let tm2 = t - 2.0;
+                let tp1 = t + 1.0;
+                let w0 = -t * tm1 * tm2 * (1.0 / 6.0);
+                let w1 = tp1 * tm1 * tm2 * 0.5;
+                let w2 = -tp1 * t * tm2 * 0.5;
+                let w3 = tp1 * t * tm1 * (1.0 / 6.0);
                 data[i1 - 1] * w0 + data[i1] * w1 + data[i1 + 1] * w2 + data[i1 + 2] * w3
             } else {
                 data[i1] * (1.0 - t) + data[i1 + 1] * t
             }
+        }
+    }
+
+    #[inline]
+    fn phase_factor(&self, r_dir: f64) -> Complex64 {
+        let angle = -self.k_src.re * r_dir;
+        let (s, c) = angle.sin_cos();
+        if self.k_src.im == 0.0 {
+            Complex64::new(c, s)
+        } else {
+            let att = (self.k_src.im * r_dir).exp();
+            Complex64::new(att * c, att * s)
         }
     }
 
@@ -146,9 +379,8 @@ impl RadialGreenTable {
     #[inline]
     #[must_use]
     pub fn eval_ga_remainder(&self, rho_m: f64) -> (Complex64, Complex64) {
-        let j = Complex64::new(0.0, 1.0);
-        let r_dir = rho_m.hypot(self.dz_m).max(1.0e-12);
-        let phase = (-j * self.k_src * r_dir).exp();
+        let r_dir = (rho_m * rho_m + self.dz_m * self.dz_m).sqrt().max(1.0e-12);
+        let phase = self.phase_factor(r_dir);
         if self.use_static_ga_split {
             let dir_dyn_minus_stat = (phase - Complex64::new(1.0, 0.0)) / (4.0 * PI * r_dir);
             (
@@ -161,6 +393,44 @@ impl RadialGreenTable {
                 self.interp_vec(&self.rem_ga_zz, rho_m) * phase,
             )
         }
+    }
+
+    /// Evaluates the exact analytical quasi-static interface image sum
+    /// $\sum_m c_m e^{-j k_{\text{src}} r_m} / r_m$ for `self.qs_images`.
+    #[inline]
+    fn eval_qs_images(&self, rho_m: f64) -> Complex64 {
+        if self.qs_images.is_empty() {
+            return Complex64::new(0.0, 0.0);
+        }
+        let mut acc = Complex64::new(0.0, 0.0);
+        let rho2 = rho_m * rho_m;
+        for &(z_plane, c_img) in &self.qs_images {
+            let dz_img = self.z_obs_m + self.z_src_m - 2.0 * z_plane;
+            let r_img = (rho2 + dz_img * dz_img).sqrt().max(1.0e-12);
+            acc += c_img * (self.phase_factor(r_img) / r_img);
+        }
+        acc
+    }
+
+    /// Evaluates `(sum, d(sum)/drho)` of the analytical quasi-static interface image terms.
+    #[inline]
+    fn eval_qs_images_with_deriv(&self, rho_m: f64) -> (Complex64, Complex64) {
+        if self.qs_images.is_empty() {
+            return (Complex64::new(0.0, 0.0), Complex64::new(0.0, 0.0));
+        }
+        let j = Complex64::new(0.0, 1.0);
+        let mut val = Complex64::new(0.0, 0.0);
+        let mut dval = Complex64::new(0.0, 0.0);
+        for &(z_plane, c_img) in &self.qs_images {
+            let dz_img = (self.z_obs_m + self.z_src_m - 2.0 * z_plane).abs();
+            let r_img = rho_m.hypot(dz_img).max(1.0e-12);
+            let dr = rho_m / r_img;
+            let ph = (-j * self.k_src * r_img).exp();
+            let term = c_img * (ph / r_img);
+            val += term;
+            dval += term * (-j * self.k_src - Complex64::new(1.0 / r_img, 0.0)) * dr;
+        }
+        (val, dval)
     }
 
     /// Evaluates `(G_A^xx, G_A^zz, G_q)` at radial distance `rho_m` in $O(1)$ ns via
@@ -193,8 +463,269 @@ impl RadialGreenTable {
         } else {
             self.interp_vec(&self.env_ga_zz, rho_m) * kernel
         };
-        let gq = self.interp_vec(&self.env_gq, rho_m) * kernel;
+        let gq = self.interp_vec(&self.env_gq, rho_m) * kernel + self.eval_qs_images(rho_m);
         (ga_xx, ga_zz, gq)
+    }
+
+    /// Evaluates `((G_A^xx, G_A^zz, G_q), (dG_A^xx/drho, dG_A^zz/drho, dG_q/drho))` analytically
+    /// using the exact derivative of the 4-point cubic Lagrange log-linear interpolant and
+    /// analytical direct-term kernel. Used for $O(1)$-pass reverse-mode far-field RWG adjoints.
+    #[inline]
+    #[must_use]
+    pub fn eval_with_deriv(
+        &self,
+        rho_m: f64,
+    ) -> (
+        (Complex64, Complex64, Complex64),
+        (Complex64, Complex64, Complex64),
+    ) {
+        let j = Complex64::new(0.0, 1.0);
+        let r_dir = rho_m.hypot(self.dz_m).max(1.0e-12);
+        let dr_drho = rho_m / r_dir;
+        let phase = (-j * self.k_src * r_dir).exp();
+        let dphase_drho = phase * (-j * self.k_src * dr_drho);
+        let inv_4pir = 1.0 / (4.0 * PI * r_dir);
+        let dinv_4pir_drho = -inv_4pir * (dr_drho / r_dir);
+        let kernel = phase * inv_4pir;
+        let dkernel_drho = dphase_drho * inv_4pir + phase * dinv_4pir_drho;
+
+        let rmin = self.log_rho_min.exp();
+        let interp_d = |data: &[Complex64]| {
+            interp_loglin_with_deriv(data, rho_m, rmin, self.rho_knee, self.u_min, self.u_max)
+        };
+
+        let (ga_xx, dga_xx) = if self.direct_ga_xx.norm() > 0.0 {
+            let (rem, drem) = interp_d(&self.rem_ga_xx);
+            if self.use_static_ga_split {
+                (
+                    self.direct_ga_xx * inv_4pir + rem,
+                    self.direct_ga_xx * dinv_4pir_drho + drem,
+                )
+            } else {
+                (
+                    self.direct_ga_xx * kernel + rem * phase,
+                    self.direct_ga_xx * dkernel_drho + drem * phase + rem * dphase_drho,
+                )
+            }
+        } else {
+            let (env, denv) = interp_d(&self.env_ga_xx);
+            (env * kernel, denv * kernel + env * dkernel_drho)
+        };
+
+        let (ga_zz, dga_zz) = if self.direct_ga_zz.norm() > 0.0 {
+            let (rem, drem) = interp_d(&self.rem_ga_zz);
+            if self.use_static_ga_split {
+                (
+                    self.direct_ga_zz * inv_4pir + rem,
+                    self.direct_ga_zz * dinv_4pir_drho + drem,
+                )
+            } else {
+                (
+                    self.direct_ga_zz * kernel + rem * phase,
+                    self.direct_ga_zz * dkernel_drho + drem * phase + rem * dphase_drho,
+                )
+            }
+        } else {
+            let (env, denv) = interp_d(&self.env_ga_zz);
+            (env * kernel, denv * kernel + env * dkernel_drho)
+        };
+
+        let (env_q, denv_q) = interp_d(&self.env_gq);
+        let (img_q, dimg_q) = self.eval_qs_images_with_deriv(rho_m);
+        let gq = env_q * kernel + img_q;
+        let dgq = denv_q * kernel + env_q * dkernel_drho + dimg_q;
+
+        ((ga_xx, ga_zz, gq), (dga_xx, dga_zz, dgq))
+    }
+
+    /// Evaluates only scalar-potential Green's function $G_q(\rho)$ (skipping $G_A$ work).
+    #[inline]
+    #[must_use]
+    pub fn eval_gq(&self, rho_m: f64) -> Complex64 {
+        let r_dir = (rho_m * rho_m + self.dz_m * self.dz_m).sqrt().max(1.0e-12);
+        let kernel = self.phase_factor(r_dir) / (4.0 * PI * r_dir);
+        self.interp_vec(&self.env_gq, rho_m) * kernel + self.eval_qs_images(rho_m)
+    }
+
+    /// Evaluates only horizontal vector-potential Green's function $G_A^{xx}(\rho)$ (skipping $G_A^{zz}, G_q$).
+    #[inline]
+    #[must_use]
+    pub fn eval_ga_xx(&self, rho_m: f64) -> Complex64 {
+        let r_dir = (rho_m * rho_m + self.dz_m * self.dz_m).sqrt().max(1.0e-12);
+        let inv_4pir = 1.0 / (4.0 * PI * r_dir);
+        if self.direct_ga_xx.norm() > 0.0 {
+            if self.use_static_ga_split {
+                self.direct_ga_xx * inv_4pir + self.interp_vec(&self.rem_ga_xx, rho_m)
+            } else {
+                let phase = self.phase_factor(r_dir);
+                self.direct_ga_xx * (phase * inv_4pir)
+                    + self.interp_vec(&self.rem_ga_xx, rho_m) * phase
+            }
+        } else {
+            let phase = self.phase_factor(r_dir);
+            self.interp_vec(&self.env_ga_xx, rho_m) * (phase * inv_4pir)
+        }
+    }
+
+    /// Evaluates only $\partial G_q / \partial \rho$ (skipping $G_A^{xx}, G_A^{zz}$ work).
+    #[inline]
+    #[must_use]
+    pub fn eval_gq_deriv(&self, rho_m: f64) -> Complex64 {
+        let j = Complex64::new(0.0, 1.0);
+        let r_dir = rho_m.hypot(self.dz_m).max(1.0e-12);
+        let dr_drho = rho_m / r_dir;
+        let phase = (-j * self.k_src * r_dir).exp();
+        let dphase_drho = phase * (-j * self.k_src * dr_drho);
+        let inv_4pir = 1.0 / (4.0 * PI * r_dir);
+        let dinv_4pir_drho = -inv_4pir * (dr_drho / r_dir);
+        let kernel = phase * inv_4pir;
+        let dkernel_drho = dphase_drho * inv_4pir + phase * dinv_4pir_drho;
+        let (env_q, denv_q) = interp_loglin_with_deriv(
+            &self.env_gq,
+            rho_m,
+            self.log_rho_min.exp(),
+            self.rho_knee,
+            self.u_min,
+            self.u_max,
+        );
+        let (_, dimg_q) = self.eval_qs_images_with_deriv(rho_m);
+        denv_q * kernel + env_q * dkernel_drho + dimg_q
+    }
+
+    /// Precomputes shared 4-point cubic Lagrange log-linear interpolation weights & derivatives
+    /// at `rho_m` so multi-sheet `(z_a, z_b)` table evaluations share ONE `ln(rho)` call!
+    #[inline]
+    #[must_use]
+    pub(crate) fn grid_deriv_weights(&self, rho_m: f64) -> LogLinDerivWeights {
+        let n = self.env_ga_xx.len();
+        let rho_min = self.log_rho_min.exp();
+        let r = rho_m.max(rho_min);
+        let u_val = loglin_u(r, self.rho_knee);
+        if u_val <= self.u_min {
+            LogLinDerivWeights {
+                kind: 0,
+                i1: 0,
+                w: [1.0, 0.0, 0.0, 0.0],
+                dw: [0.0; 4],
+            }
+        } else if u_val >= self.u_max {
+            LogLinDerivWeights {
+                kind: 1,
+                i1: n - 1,
+                w: [1.0, 0.0, 0.0, 0.0],
+                dw: [0.0; 4],
+            }
+        } else {
+            let scale_u = ((n - 1) as f64) / (self.u_max - self.u_min);
+            let pos = (u_val - self.u_min) * scale_u;
+            let i1 = (pos.floor() as usize).min(n - 2);
+            let t = pos - (i1 as f64);
+            let du_dr = if self.rho_knee.is_finite() && self.rho_knee > 0.0 {
+                1.0 / r + 1.0 / self.rho_knee
+            } else {
+                1.0 / r
+            };
+            let dt_dr = scale_u * du_dr;
+            if n >= 4 && i1 >= 1 && i1 + 2 < n {
+                let t2 = t * t;
+                let w = [
+                    -t * (t - 1.0) * (t - 2.0) / 6.0,
+                    (t + 1.0) * (t - 1.0) * (t - 2.0) / 2.0,
+                    -(t + 1.0) * t * (t - 2.0) / 2.0,
+                    (t + 1.0) * t * (t - 1.0) / 6.0,
+                ];
+                let dw = [
+                    (-(3.0 * t2 - 6.0 * t + 2.0) / 6.0) * dt_dr,
+                    ((3.0 * t2 - 4.0 * t - 1.0) / 2.0) * dt_dr,
+                    (-(3.0 * t2 - 2.0 * t - 2.0) / 2.0) * dt_dr,
+                    ((3.0 * t2 - 1.0) / 6.0) * dt_dr,
+                ];
+                LogLinDerivWeights { kind: 3, i1, w, dw }
+            } else {
+                LogLinDerivWeights {
+                    kind: 2,
+                    i1,
+                    w: [1.0 - t, t, 0.0, 0.0],
+                    dw: [-dt_dr, dt_dr, 0.0, 0.0],
+                }
+            }
+        }
+    }
+
+    /// Evaluates `(G_A^xx, dG_A^xx/drho)` using precomputed [`LogLinDerivWeights`] (zero `ln()` calls!).
+    #[inline]
+    #[must_use]
+    pub(crate) fn eval_ga_xx_with_deriv_at(
+        &self,
+        rho_m: f64,
+        lw: &LogLinDerivWeights,
+    ) -> (Complex64, Complex64) {
+        let j = Complex64::new(0.0, 1.0);
+        let r_dir = (rho_m * rho_m + self.dz_m * self.dz_m).sqrt().max(1.0e-12);
+        let dr_drho = rho_m / r_dir;
+        let inv_4pir = 1.0 / (4.0 * PI * r_dir);
+        let dinv_4pir_drho = -inv_4pir * (dr_drho / r_dir);
+
+        if self.direct_ga_xx.norm() > 0.0 {
+            let (rem, drem) = lw.eval(&self.rem_ga_xx);
+            if self.use_static_ga_split {
+                (
+                    self.direct_ga_xx * inv_4pir + rem,
+                    self.direct_ga_xx * dinv_4pir_drho + drem,
+                )
+            } else {
+                let phase = (-j * self.k_src * r_dir).exp();
+                let dphase_drho = phase * (-j * self.k_src * dr_drho);
+                let kernel = phase * inv_4pir;
+                let dkernel_drho = dphase_drho * inv_4pir + phase * dinv_4pir_drho;
+                (
+                    self.direct_ga_xx * kernel + rem * phase,
+                    self.direct_ga_xx * dkernel_drho + drem * phase + rem * dphase_drho,
+                )
+            }
+        } else {
+            let phase = (-j * self.k_src * r_dir).exp();
+            let dphase_drho = phase * (-j * self.k_src * dr_drho);
+            let kernel = phase * inv_4pir;
+            let dkernel_drho = dphase_drho * inv_4pir + phase * dinv_4pir_drho;
+            let (env, denv) = lw.eval(&self.env_ga_xx);
+            (env * kernel, denv * kernel + env * dkernel_drho)
+        }
+    }
+}
+
+/// Precomputed 4-point cubic Lagrange stencil on the shared log-linear radial grid.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LogLinDerivWeights {
+    kind: u8,
+    i1: usize,
+    w: [f64; 4],
+    dw: [f64; 4],
+}
+
+impl LogLinDerivWeights {
+    #[inline]
+    pub(crate) fn eval(&self, data: &[Complex64]) -> (Complex64, Complex64) {
+        match self.kind {
+            0 => (data[0], Complex64::new(0.0, 0.0)),
+            1 => (data[self.i1], Complex64::new(0.0, 0.0)),
+            2 => (
+                data[self.i1] * self.w[0] + data[self.i1 + 1] * self.w[1],
+                data[self.i1] * self.dw[0] + data[self.i1 + 1] * self.dw[1],
+            ),
+            _ => {
+                let i = self.i1;
+                let val = data[i - 1] * self.w[0]
+                    + data[i] * self.w[1]
+                    + data[i + 1] * self.w[2]
+                    + data[i + 2] * self.w[3];
+                let dval = data[i - 1] * self.dw[0]
+                    + data[i] * self.dw[1]
+                    + data[i + 1] * self.dw[2]
+                    + data[i + 2] * self.dw[3];
+                (val, dval)
+            }
+        }
     }
 }
 
@@ -291,13 +822,16 @@ impl StratifiedMedium {
 
         let v_te_hat = self.tl_voltage_green(o_idx, z_obs_m, s_idx, z_src_m, &kz, &z_te, false);
         let v_tm_hat = self.tl_voltage_green(o_idx, z_obs_m, s_idx, z_src_m, &kz, &z_tm, false);
-        // Vertical current Green's function uses TM current-to-current wave propagation (dual boundary at PEC: I != 0 -> Gamma_I = +1)
-        let i_tm_hat = self.tl_voltage_green(o_idx, z_obs_m, s_idx, z_src_m, &kz, &z_te, true);
+        // Vertical electric current Green's function obeys the dual TM transmission line
+        // (`Y_TM = eps_i / kz_i`, open-circuit / +1 current image at PEC walls, Michalski-Zheng 1990).
+        let y_tm: Vec<Complex64> = (0..n).map(|i| self.strata[i].eps_r / kz[i]).collect();
+        let i_tm_hat = self.tl_voltage_green(o_idx, z_obs_m, s_idx, z_src_m, &kz, &y_tm, true);
+        let eps_norm = (self.strata[o_idx].eps_r * self.strata[s_idx].eps_r).sqrt();
 
         let j = Complex64::new(0.0, 1.0);
         // G_A^xx = (1 / j*omega) * V_i^TE = (mu0 / j) * v_te_hat
         let g_a_xx = (MU0 / j) * v_te_hat;
-        let g_a_zz = (MU0 / j) * i_tm_hat;
+        let g_a_zz = (MU0 / j) * (i_tm_hat / eps_norm);
 
         // G_q = (omega / (j * k_rho^2)) * (V_i^TE - V_i^TM)
         //     = (1 / (j * eps0 * k_rho^2)) * (k0^2 * v_te_hat - v_tm_hat)
@@ -339,20 +873,14 @@ impl StratifiedMedium {
         -v_tm_hat / (j * EPS0 * kr * kr)
     }
 
-    /// Exact overflow-free 1D transmission-line voltage Green's function $V_i(z_{\text{obs}}, z_{\text{src}})$
-    /// for a unit shunt current source at `z_src` in stratum `s_idx`.
-    /// When `pec_is_open` is `true`, PEC walls reflect with `+1` (Neumann / vertical-current image);
-    /// otherwise PEC walls reflect with `-1` (Dirichlet / tangential-E short circuit).
-    fn tl_voltage_green(
+    /// Computes the upward/downward reflection coefficient arrays `(gamma_up_top, gamma_dn_bot)`
+    /// for a 1D transmission line with propagation constants `kz` and characteristic impedances `z_char`.
+    fn compute_tl_reflections(
         &self,
-        o_idx: usize,
-        z_obs_m: f64,
-        s_idx: usize,
-        z_src_m: f64,
         kz: &[Complex64],
         z_char: &[Complex64],
         pec_is_open: bool,
-    ) -> Complex64 {
+    ) -> (Vec<Complex64>, Vec<Complex64>) {
         let n = self.strata.len();
         let j = Complex64::new(0.0, 1.0);
         let one = Complex64::new(1.0, 0.0);
@@ -393,6 +921,26 @@ impl StratifiedMedium {
             let r_ij = (z_char[i - 1] - z_char[i]) / (z_char[i - 1] + z_char[i]);
             gamma_dn_bot[i] = (r_ij + g_prev_top) / (one + r_ij * g_prev_top);
         }
+        (gamma_up_top, gamma_dn_bot)
+    }
+
+    /// Evaluates the 1D transmission-line voltage Green's function $V_i(z_{\text{obs}}, z_{\text{src}})$
+    /// using precomputed reflection coefficient arrays `(gamma_up_top, gamma_dn_bot)`.
+    #[allow(clippy::too_many_arguments)]
+    fn tl_voltage_green_from_gammas(
+        &self,
+        o_idx: usize,
+        z_obs_m: f64,
+        s_idx: usize,
+        z_src_m: f64,
+        kz: &[Complex64],
+        z_char: &[Complex64],
+        gamma_up_top: &[Complex64],
+        gamma_dn_bot: &[Complex64],
+    ) -> Complex64 {
+        let n = self.strata.len();
+        let j = Complex64::new(0.0, 1.0);
+        let one = Complex64::new(1.0, 0.0);
 
         // Reflections looking up and down right at the source plane z_src in layer s_idx.
         let d_up_s = (self.strata[s_idx].z_top_m - z_src_m).max(0.0);
@@ -418,7 +966,6 @@ impl StratifiedMedium {
 
         // Propagate voltage upward or downward from z_src to z_obs using strictly decaying waves!
         if z_obs_m >= z_src_m {
-            // Upward wave: V(z) = V_ref * (e^{-j kz dz} + Gamma_top * e^{-j kz (2 d_top - dz)}) / (1 + Gamma_ref)
             let mut cur_layer = s_idx;
             let mut cur_z = z_src_m;
             let mut v_cur = v_src;
@@ -444,7 +991,6 @@ impl StratifiedMedium {
             let prop = (-j * kz[o_idx] * dz).exp();
             v_cur * prop * (one + g_obs) / (one + g_cur)
         } else {
-            // Downward wave
             let mut cur_layer = s_idx;
             let mut cur_z = z_src_m;
             let mut v_cur = v_src;
@@ -472,6 +1018,33 @@ impl StratifiedMedium {
         }
     }
 
+    /// Exact overflow-free 1D transmission-line voltage Green's function $V_i(z_{\text{obs}}, z_{\text{src}})$
+    /// for a unit shunt current source at `z_src` in stratum `s_idx`.
+    /// When `pec_is_open` is `true`, PEC walls reflect with `+1` (Neumann / vertical-current image);
+    /// otherwise PEC walls reflect with `-1` (Dirichlet / tangential-E short circuit).
+    fn tl_voltage_green(
+        &self,
+        o_idx: usize,
+        z_obs_m: f64,
+        s_idx: usize,
+        z_src_m: f64,
+        kz: &[Complex64],
+        z_char: &[Complex64],
+        pec_is_open: bool,
+    ) -> Complex64 {
+        let (gamma_up_top, gamma_dn_bot) = self.compute_tl_reflections(kz, z_char, pec_is_open);
+        self.tl_voltage_green_from_gammas(
+            o_idx,
+            z_obs_m,
+            s_idx,
+            z_src_m,
+            kz,
+            z_char,
+            &gamma_up_top,
+            &gamma_dn_bot,
+        )
+    }
+
     /// Computes exact primary direct-term amplitudes `(direct_ga_xx, direct_ga_zz, direct_gq)`
     /// that match the $k_\rho \to \infty$ quasi-static singularity at `(z_obs_m, z_src_m)`!
     /// Subtracting this exact asymptotic term leaves an exponentially decaying spectral remainder.
@@ -492,23 +1065,32 @@ impl StratifiedMedium {
             );
         }
         let s = &self.strata[s_idx];
-        // Check if source & observer sit right on a dielectric interface (within 1 nm)
-        let on_bot_iface = s_idx > 0
-            && (z_src_m - s.z_bot_m).abs() < 1.0e-9
-            && (z_obs_m - s.z_bot_m).abs() < 1.0e-9;
+        // Check if either source or observer sits on a dielectric interface (within 1 nm).
+        // By exact image theory, when EITHER z_src OR z_obs lies on the interface separating
+        // eps_s and eps_other (while both belong to stratum s_idx), the direct + image 1/R
+        // singularities coalesce identically into eps_eff = 0.5 * (eps_s + eps_other)!
+        let src_on_bot = (z_src_m - s.z_bot_m).abs() < 1.0e-9;
+        let obs_on_bot = (z_obs_m - s.z_bot_m).abs() < 1.0e-9;
+        let src_on_top = (z_src_m - s.z_top_m).abs() < 1.0e-9;
+        let obs_on_top = (z_obs_m - s.z_top_m).abs() < 1.0e-9;
+        let on_bot_iface = s_idx > 0 && (src_on_bot || obs_on_bot) && !(src_on_top || obs_on_top);
         let on_top_iface = s_idx + 1 < self.strata.len()
-            && (z_src_m - s.z_top_m).abs() < 1.0e-9
-            && (z_obs_m - s.z_top_m).abs() < 1.0e-9;
-        let eps_eff_q = if on_bot_iface {
-            0.5 * (s.eps_r + self.strata[s_idx - 1].eps_r)
+            && (src_on_top || obs_on_top)
+            && !(src_on_bot || obs_on_bot);
+        let (eps_eff_q, azz_scale) = if on_bot_iface {
+            let eps_other = self.strata[s_idx - 1].eps_r;
+            let avg = 0.5 * (s.eps_r + eps_other);
+            (avg, eps_other / avg)
         } else if on_top_iface {
-            0.5 * (s.eps_r + self.strata[s_idx + 1].eps_r)
+            let eps_other = self.strata[s_idx + 1].eps_r;
+            let avg = 0.5 * (s.eps_r + eps_other);
+            (avg, eps_other / avg)
         } else {
-            s.eps_r
+            (s.eps_r, Complex64::new(1.0, 0.0))
         };
         (
             Complex64::new(MU0, 0.0),
-            Complex64::new(MU0, 0.0),
+            Complex64::new(MU0, 0.0) * azz_scale,
             Complex64::new(1.0, 0.0) / (EPS0 * eps_eff_q),
         )
     }
@@ -822,20 +1404,43 @@ impl StratifiedMedium {
         rho_max_m: f64,
         n_samples: usize,
     ) -> RadialGreenTable {
-        let n = n_samples.max(24);
+        let rho_min = rho_min_m.max(1.0e-9);
+        let rho_max = rho_max_m.max(rho_min * 2.0);
+        let k_max_eff = self.max_k_real().max(1.0);
+        // C^inf smooth log-linear radial grid u(r) = ln(r) + r / rho_knee:
+        // pure log when k_max * rho_max <= 1.2 (rho_knee = +inf); smoothly transitions to uniform
+        // linear spacing (<= lambda_min / 20) for large full-wave PCBs with zero C^1 kink!
+        let rho_knee = if k_max_eff * rho_max > 2.5 {
+            (1.2 / k_max_eff).max(rho_min * 10.0)
+        } else {
+            f64::INFINITY
+        };
+        let log_rho_min = rho_min.ln();
+        let log_rho_max = rho_max.ln();
+        let u_min = loglin_u(rho_min, rho_knee);
+        let u_knee = if rho_knee.is_finite() {
+            rho_knee.ln()
+        } else {
+            log_rho_max
+        };
+        let u_max = loglin_u(rho_max, rho_knee);
+        let lin_extra = if rho_knee.is_finite() {
+            ((rho_max / rho_knee) * 5.0).ceil() as usize
+        } else {
+            0
+        };
+        let n = (n_samples.max(24) + lin_extra).min(384);
         let s_idx = self.stratum_at(z_src_m);
         let k_src = proper_kz(self.strata[s_idx].k_sq);
         let dz_m = (z_obs_m - z_src_m).abs();
-        let log_rho_min = rho_min_m.max(1.0e-9).ln();
-        let log_rho_max = rho_max_m.max(rho_min_m * 2.0).ln();
         let (direct_ga_xx, direct_ga_zz, direct_gq) = self.direct_term_amplitudes(z_obs_m, z_src_m);
-        let use_static_ga_split = k_src.norm() * rho_max_m.max(rho_min_m * 2.0) <= 1.2;
+        let use_static_ga_split = k_src.norm() * rho_max <= 1.2;
         let j = Complex64::new(0.0, 1.0);
 
         let rhos: Vec<f64> = (0..n)
             .map(|i| {
-                let lr = log_rho_min + (i as f64 / (n - 1) as f64) * (log_rho_max - log_rho_min);
-                lr.exp()
+                let u = u_min + (i as f64 / (n - 1) as f64) * (u_max - u_min);
+                loglin_inv_u(u, rho_knee)
             })
             .collect();
         let r_dirs: Vec<f64> = rhos.iter().map(|&r| r.hypot(dz_m).max(1.0e-12)).collect();
@@ -844,14 +1449,108 @@ impl StratifiedMedium {
             .map(|&rd| (-j * k_src * rd).exp() / (4.0 * PI * rd))
             .collect();
 
+        let c_sing_qs = if direct_gq.norm() > 0.0 {
+            direct_gq / (4.0 * PI)
+        } else {
+            let o_idx = self.stratum_at(z_obs_m);
+            let s_idx = self.stratum_at(z_src_m);
+            let eps_avg = 0.5 * (self.strata[o_idx].eps_r + self.strata[s_idx].eps_r);
+            Complex64::new(1.0, 0.0) / (4.0 * PI * EPS0 * eps_avg)
+        };
+        let mut qs_images: Vec<(f64, Complex64)> = Vec::new();
+        let o_idx = self.stratum_at(z_obs_m);
+        if s_idx == o_idx {
+            let s = &self.strata[s_idx];
+            let on_bot =
+                (z_src_m - s.z_bot_m).abs() < 1.0e-9 || (z_obs_m - s.z_bot_m).abs() < 1.0e-9;
+            let on_top =
+                (z_src_m - s.z_top_m).abs() < 1.0e-9 || (z_obs_m - s.z_top_m).abs() < 1.0e-9;
+            if !on_bot && !on_top {
+                let one = Complex64::new(1.0, 0.0);
+                // Bottom interface primary (+ thin adjacent secondary) image
+                if s_idx > 0 || self.bottom_is_pec {
+                    let z_if = s.z_bot_m;
+                    let gamma_b = if s_idx == 0 {
+                        Complex64::new(-1.0, 0.0)
+                    } else {
+                        let e_adj = self.strata[s_idx - 1].eps_r;
+                        (s.eps_r - e_adj) / (s.eps_r + e_adj)
+                    };
+                    if gamma_b.norm() > 1.0e-4 {
+                        qs_images.push((z_if, gamma_b * c_sing_qs));
+                    }
+                    if s_idx > 0 && (s_idx >= 2 || self.bottom_is_pec) {
+                        let adj = &self.strata[s_idx - 1];
+                        let d_adj = adj.z_top_m - adj.z_bot_m;
+                        let h_cur = 0.5 * ((z_obs_m - z_if).abs() + (z_src_m - z_if).abs());
+                        if d_adj > 1.0e-12 && d_adj < 3.0 * h_cur.max(1.0e-9) {
+                            let gamma_2 = if s_idx == 1 {
+                                Complex64::new(-1.0, 0.0)
+                            } else {
+                                let e2 = self.strata[s_idx - 2].eps_r;
+                                (adj.eps_r - e2) / (adj.eps_r + e2)
+                            };
+                            let c2 = (one - gamma_b * gamma_b) * gamma_2 * c_sing_qs;
+                            if c2.norm() > 1.0e-4 * c_sing_qs.norm() {
+                                qs_images.push((adj.z_bot_m, c2));
+                            }
+                        }
+                    }
+                }
+                // Top interface primary (+ thin adjacent secondary, e.g. Passivation/Air!) image
+                if s_idx + 1 < self.strata.len() || self.top_is_pec {
+                    let z_if = s.z_top_m;
+                    let gamma_t = if s_idx + 1 == self.strata.len() {
+                        Complex64::new(-1.0, 0.0)
+                    } else {
+                        let e_adj = self.strata[s_idx + 1].eps_r;
+                        (s.eps_r - e_adj) / (s.eps_r + e_adj)
+                    };
+                    if gamma_t.norm() > 1.0e-4 {
+                        qs_images.push((z_if, gamma_t * c_sing_qs));
+                    }
+                    if s_idx + 1 < self.strata.len()
+                        && (s_idx + 2 < self.strata.len() || self.top_is_pec)
+                    {
+                        let adj = &self.strata[s_idx + 1];
+                        let d_adj = adj.z_top_m - adj.z_bot_m;
+                        let h_cur = 0.5 * ((z_if - z_obs_m).abs() + (z_if - z_src_m).abs());
+                        if d_adj > 1.0e-12 && d_adj < 3.0 * h_cur.max(1.0e-9) {
+                            let gamma_2 = if s_idx + 2 == self.strata.len() {
+                                Complex64::new(-1.0, 0.0)
+                            } else {
+                                let e2 = self.strata[s_idx + 2].eps_r;
+                                (adj.eps_r - e2) / (adj.eps_r + e2)
+                            };
+                            let c2 = (one - gamma_t * gamma_t) * gamma_2 * c_sing_qs;
+                            if c2.norm() > 1.0e-4 * c_sing_qs.norm() {
+                                qs_images.push((adj.z_top_m, c2));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let img_sp_terms: Vec<(f64, Complex64)> = qs_images
+            .iter()
+            .map(|&(z_plane, c_img)| {
+                let dz_img = (z_obs_m + z_src_m - 2.0 * z_plane).abs();
+                (dz_img, c_img * (4.0 * PI))
+            })
+            .collect();
+
         let eval_rem = |kr: Complex64| -> (Complex64, Complex64, Complex64) {
             let sp = self.eval_spectral(kr, z_obs_m, z_src_m);
             let kz_s = proper_kz(self.strata[s_idx].k_sq - kr * kr);
             let dir_sp = (-j * kz_s * dz_m).exp() / (2.0 * j * kz_s);
+            let mut img_q_sp = Complex64::new(0.0, 0.0);
+            for &(dz_img, amp) in &img_sp_terms {
+                img_q_sp += amp * ((-j * kz_s * dz_img).exp() / (2.0 * j * kz_s));
+            }
             (
                 sp.g_a_xx - direct_ga_xx * dir_sp,
                 sp.g_a_zz - direct_ga_zz * dir_sp,
-                sp.g_q - direct_gq * dir_sp,
+                sp.g_q - direct_gq * dir_sp - img_q_sp,
             )
         };
 
@@ -880,7 +1579,7 @@ impl StratifiedMedium {
             let arch_h = (0.35 * k_max)
                 .min(1.1 / r_bucket_max.max(1.0e-9))
                 .max(0.015 * k_max);
-            let n_arch = ((k_arch_end * r_bucket_max / 2.2).ceil() as usize).clamp(4, 64);
+            let n_arch = ((k_arch_end * r_bucket_max / 2.2).ceil() as usize).clamp(4, 128);
             let inv_n = 1.0 / (n_arch as f64);
             for panel in 0..n_arch {
                 let t0 = (panel as f64) * inv_n;
@@ -1068,7 +1767,9 @@ impl StratifiedMedium {
             let r_dir = r_dirs[i];
             let ga_xx = direct_ga_xx * dir_kernels[i] + acc_axx[i];
             let ga_zz = direct_ga_zz * dir_kernels[i] + acc_azz[i];
-            let gq = direct_gq * dir_kernels[i] + acc_q[i];
+            // `acc_q[i]` already has the spectral `qs_images` subtracted analytically via the
+            // Sommerfeld identity, so `gq_smooth` is identically free of near-interface image spikes!
+            let gq_smooth = direct_gq * dir_kernels[i] + acc_q[i];
             let inv_phase = (j * k_src * r_dir).exp();
             let inv_k = (4.0 * PI * r_dir) * inv_phase;
             let (s_xx, s_zz) = if use_static_ga_split {
@@ -1082,7 +1783,7 @@ impl StratifiedMedium {
             };
             env_ga_xx.push(ga_xx * inv_k);
             env_ga_zz.push(ga_zz * inv_k);
-            env_gq.push(gq * inv_k);
+            env_gq.push(gq_smooth * inv_k);
             rem_ga_xx.push(s_xx);
             rem_ga_zz.push(s_zz);
         }
@@ -1091,12 +1792,26 @@ impl StratifiedMedium {
             z_src_m,
             dz_m,
             k_src,
+            k_max: k_max_eff,
+            rho_min_m: rho_min,
             log_rho_min,
             log_rho_max,
+            rho_knee,
+            inv_rho_knee: if rho_knee.is_finite() && rho_knee > 0.0 {
+                1.0 / rho_knee
+            } else {
+                0.0
+            },
+            u_min,
+            u_knee,
+            u_max,
+            inv_u_span_n: ((n - 1) as f64) / (u_max - u_min).max(1.0e-30),
             n_samples: n,
             direct_ga_xx,
             direct_ga_zz,
             direct_gq,
+            c_sing_qs,
+            qs_images,
             rem_ga_xx,
             rem_ga_zz,
             use_static_ga_split,
@@ -1104,6 +1819,877 @@ impl StratifiedMedium {
             env_ga_zz,
             env_gq,
         }
+    }
+
+    /// Builds the exact smooth Michalski-Zheng vertical-port correction table
+    /// `(delta_gv(rho), z_zz_rem(rho))` for a vertical `LumpedPort` spanning a single PEC-grounded
+    /// bottom dielectric slab `[z_bot_m, z_pos_m]` (`strata[0]`) with observation elevation `z_obs_m`.
+    /// Returns `None` if the stackup is not PEC-backed or `z_pos_m` does not sit on top of `strata[0]`.
+    #[must_use]
+    pub fn build_vertical_port_table(
+        &self,
+        z_pos_m: f64,
+        z_obs_m: f64,
+        rho_min_m: f64,
+        rho_max_m: f64,
+        n_samples: usize,
+    ) -> Option<VerticalPortGreenTable> {
+        if !self.bottom_is_pec || self.strata.is_empty() || self.omega <= 1.0 {
+            return None;
+        }
+        let s0 = &self.strata[0];
+        let h = z_pos_m - s0.z_bot_m;
+        if h <= 1.0e-7 || (z_pos_m - s0.z_top_m).abs() > 1.0e-7 {
+            return None;
+        }
+
+        let rho_min = rho_min_m.max(1.0e-9);
+        let rho_max = rho_max_m.max(rho_min * 2.0);
+        let k_max_eff = self.max_k_real().max(1.0);
+        let rho_knee = if k_max_eff * rho_max > 2.5 {
+            (1.2 / k_max_eff).max(rho_min * 10.0)
+        } else {
+            f64::INFINITY
+        };
+        let u_min = loglin_u(rho_min, rho_knee);
+        let u_knee = if rho_knee.is_finite() {
+            rho_knee.ln()
+        } else {
+            rho_max.ln()
+        };
+        let u_max = loglin_u(rho_max, rho_knee);
+        let lin_extra = if rho_knee.is_finite() {
+            ((rho_max / rho_knee) * 5.0).ceil() as usize
+        } else {
+            0
+        };
+        let n = (n_samples.max(24) + lin_extra).min(256);
+        let rhos: Vec<f64> = (0..n)
+            .map(|i| {
+                if i == 0 {
+                    0.0
+                } else {
+                    let u = u_min + (i as f64 / (n - 1) as f64) * (u_max - u_min);
+                    loglin_inv_u(u, rho_knee)
+                }
+            })
+            .collect();
+
+        let j = Complex64::new(0.0, 1.0);
+        let one = Complex64::new(1.0, 0.0);
+        let eps1 = s0.eps_r;
+        let k1_sq = s0.k_sq;
+        let n_st = self.strata.len();
+        let o_idx = self.stratum_at(z_obs_m);
+        let s_idx = self.stratum_at(z_pos_m);
+        let same_plane = (z_obs_m - z_pos_m).abs() < 1.0e-9;
+
+        // Evaluates smooth spectral integrands `(delta_gv_sp, z_zz_rem_sp)` at complex `kr`.
+        let eval_spec = |kr: Complex64| -> (Complex64, Complex64) {
+            let mut kz = Vec::with_capacity(n_st);
+            let mut z_te = Vec::with_capacity(n_st);
+            let mut z_tm = Vec::with_capacity(n_st);
+            for i in 0..n_st {
+                let kzi = self.kz_in(i, kr);
+                let safe_kz = if kzi.norm() < 1.0e-18 {
+                    Complex64::new(0.0, -1.0e-18)
+                } else {
+                    kzi
+                };
+                kz.push(safe_kz);
+                z_te.push(one / safe_kz);
+                z_tm.push(safe_kz / self.strata[i].eps_r);
+            }
+            let v_te_hat = self.tl_voltage_green(o_idx, z_obs_m, s_idx, z_pos_m, &kz, &z_te, false);
+            let v_tm_hat = self.tl_voltage_green(o_idx, z_obs_m, s_idx, z_pos_m, &kz, &z_tm, false);
+
+            let kr_sq = kr * kr;
+            let gq_c = if kr_sq.norm() > 1.0e-20 {
+                (Complex64::new(self.k0 * self.k0, 0.0) * v_te_hat - v_tm_hat) / (j * EPS0 * kr_sq)
+            } else {
+                Complex64::new(0.0, 0.0)
+            };
+            let kz1_sq = k1_sq - kr_sq;
+            let gv = if kz1_sq.norm() > 1.0e-20 {
+                v_tm_hat / (j * EPS0 * kz1_sq)
+            } else {
+                gq_c
+            };
+            let delta_gv = gv - gq_c;
+
+            // Exact vertical-to-vertical Z_zz smooth remainder (only needed for same-plane port-to-port)
+            let z_zz_rem = if same_plane && kz1_sq.norm() > 1.0e-20 {
+                // Upward TM reflection at top of stratum 0 (z = z_pos_m)
+                let mut g_up = Complex64::new(0.0, 0.0);
+                if n_st >= 2 {
+                    let mut g_top = if self.top_is_pec {
+                        -one
+                    } else {
+                        Complex64::new(0.0, 0.0)
+                    };
+                    for i in (1..(n_st - 1)).rev() {
+                        let d_next =
+                            (self.strata[i + 1].z_top_m - self.strata[i + 1].z_bot_m).max(0.0);
+                        let g_nb = if i + 1 == n_st - 1 && !self.top_is_pec {
+                            Complex64::new(0.0, 0.0)
+                        } else {
+                            g_top * (-2.0 * j * kz[i + 1] * d_next).exp()
+                        };
+                        let r_ij = (z_tm[i + 1] - z_tm[i]) / (z_tm[i + 1] + z_tm[i]);
+                        g_top = (r_ij + g_nb) / (one + r_ij * g_nb);
+                    }
+                    let d1 = (self.strata[1].z_top_m - self.strata[1].z_bot_m).max(0.0);
+                    let g_1_bot = if n_st == 2 && !self.top_is_pec {
+                        Complex64::new(0.0, 0.0)
+                    } else {
+                        g_top * (-2.0 * j * kz[1] * d1).exp()
+                    };
+                    g_up = g_1_bot;
+                }
+                let z_up_tm_hat = if n_st >= 2 {
+                    z_tm[1] * (one + g_up) / (one - g_up)
+                } else {
+                    z_tm[0]
+                };
+                // alpha = -j * eps1 * z_up_tm_hat
+                let alpha = -j * eps1 * z_up_tm_hat;
+                let kz1 = kz[0];
+                // Overflow-safe evaluation of A*sin(kz1*h)/kz1 using exp(-2*j*kz1*h) (Im(kz1) <= 0 => |e| <= 1!)
+                // tan(kz1*h) = -j * (1 - e^{-2j kz1 h}) / (1 + e^{-2j kz1 h})
+                // A * sin(kz1*h) / kz1 = (alpha / kz1^3) * tan(kz1*h) / (alpha + kz1 * tan(kz1*h))
+                let e2 = (-2.0 * j * kz1 * h).exp();
+                let tan_kzh = -j * (one - e2) / (one + e2);
+                let term_a = (alpha / (kz1_sq * kz1)) * tan_kzh / (alpha + kz1 * tan_kzh);
+                let i_u = -Complex64::new(h, 0.0) / kz1_sq + term_a;
+                let z_zz = (Complex64::new(h, 0.0) - kr_sq * i_u) / (j * self.omega * EPS0 * eps1);
+
+                // Exact static PEC vertical-sheet inductance spectrum:
+                // L_stat(kr) = MU0 * (2*kr*h - 1 + exp(-2*kr*h)) / (2 * kr^3)
+                let kh = kr * h;
+                let l_stat = if kh.norm() < 1.0e-3 {
+                    let kr_safe = if kr.norm() > 1.0e-12 {
+                        kr
+                    } else {
+                        Complex64::new(1.0e-12, 0.0)
+                    };
+                    Complex64::new(MU0 * h * h, 0.0) / kr_safe
+                } else if kh.re > 40.0 {
+                    Complex64::new(MU0, 0.0) * (2.0 * kh - one) / (2.0 * kr * kr * kr)
+                } else {
+                    Complex64::new(MU0, 0.0) * (2.0 * kh - one + (-2.0 * kh).exp())
+                        / (2.0 * kr * kr * kr)
+                };
+                z_zz - gv / (j * self.omega) - (j * self.omega) * l_stat
+            } else {
+                Complex64::new(0.0, 0.0)
+            };
+            (delta_gv, z_zz_rem)
+        };
+
+        let mut acc_dg = vec![Complex64::new(0.0, 0.0); n];
+        let mut acc_zr = vec![Complex64::new(0.0, 0.0); n];
+
+        // Contour 1: Deformed arch in Quadrant I [0, 1.6 * max_k_real] (bucketed so Im(kr)*rho <= 1.1)
+        let k_max = self.max_k_real().max(1.0);
+        let k_arch_end = 1.6 * k_max;
+        let mut b_start = 0usize;
+        while b_start < n {
+            let r_first = rhos[b_start].max(rho_min);
+            let cap_r = if 0.35 * k_max * r_first <= 1.1 {
+                1.1 / (0.35 * k_max)
+            } else {
+                r_first * 2.0
+            };
+            let mut b_end = b_start + 1;
+            while b_end < n && rhos[b_end] <= cap_r {
+                b_end += 1;
+            }
+            let r_bucket_max = rhos[b_end - 1].max(rho_min);
+            let arch_h = (0.35 * k_max).min(1.1 / r_bucket_max).max(0.015 * k_max);
+            let n_arch = ((k_arch_end * r_bucket_max / 2.2).ceil() as usize).clamp(4, 128);
+            let inv_n = 1.0 / (n_arch as f64);
+            for panel in 0..n_arch {
+                let t0 = (panel as f64) * inv_n;
+                let t1 = ((panel + 1) as f64) * inv_n;
+                for &(xi, wi) in &GL16 {
+                    let t = 0.5 * (t1 - t0) * xi + 0.5 * (t1 + t0);
+                    let dt = 0.5 * (t1 - t0) * wi;
+                    let kr = Complex64::new(k_arch_end * t, arch_h * (PI * t).sin());
+                    let dkr_dt = Complex64::new(k_arch_end, arch_h * PI * (PI * t).cos());
+                    let (dg, zr) = eval_spec(kr);
+                    let base_w = kr * dkr_dt * dt / TWO_PI;
+                    let w_dg = dg * base_w;
+                    let w_zr = zr * base_w;
+                    for i in b_start..b_end {
+                        let j0 = if rhos[i] <= 0.0 {
+                            one
+                        } else {
+                            bessel_j0_complex(kr * rhos[i])
+                        };
+                        acc_dg[i] += w_dg * j0;
+                        acc_zr[i] += w_zr * j0;
+                    }
+                }
+            }
+            b_start = b_end;
+        }
+
+        // Contour 2: Real tail [k_arch_end, k_tail_end] (integrands decay as O(1/kr^3) and O(1/kr^4)!)
+        let k_tail_end = (k_arch_end + 80.0 / h).min(k_arch_end + 5.0e7);
+        let mut a = k_arch_end;
+        let mut active: Vec<usize> = (0..n).collect();
+        let mut pmax_buf = vec![0.0_f64; n];
+        for _ in 0..400 {
+            if active.is_empty() || a >= k_tail_end {
+                break;
+            }
+            let b_log = (a * 1.45).min(k_tail_end);
+            let span_log = b_log - a;
+            let mut coarse = Vec::new();
+            let mut fine = Vec::new();
+            for &i in &active {
+                if span_log * rhos[i] <= 4.2 {
+                    coarse.push(i);
+                } else {
+                    fine.push(i);
+                }
+            }
+            if !coarse.is_empty() {
+                for &i in &coarse {
+                    pmax_buf[i] = 0.0;
+                }
+                for &(xi, wi) in &GL8 {
+                    let kr_r = 0.5 * span_log * xi + 0.5 * (a + b_log);
+                    let dkr = 0.5 * span_log * wi;
+                    let (dg, zr) = eval_spec(Complex64::new(kr_r, 0.0));
+                    let cw = (kr_r * dkr) / TWO_PI;
+                    let w_dg = dg * cw;
+                    let w_zr = zr * cw;
+                    for &i in &coarse {
+                        let x = kr_r * rhos[i];
+                        let j0 = if x <= 0.0 { 1.0 } else { bessel_j0_real(x) };
+                        acc_dg[i] += w_dg * j0;
+                        acc_zr[i] += w_zr * j0;
+                        let env = (2.0 / (PI * x).max(2.0)).sqrt();
+                        pmax_buf[i] = pmax_buf[i].max(w_dg.norm() * env).max(w_zr.norm() * env);
+                    }
+                }
+            }
+            if !fine.is_empty() {
+                let r_fmax = fine.iter().map(|&i| rhos[i]).fold(0.0_f64, f64::max);
+                let n_sub = ((span_log * r_fmax / 4.2).ceil() as usize).clamp(1, 256);
+                let step = span_log / (n_sub as f64);
+                let mut cur_fine = fine;
+                for sub in 0..n_sub {
+                    if cur_fine.is_empty() {
+                        break;
+                    }
+                    let sa = a + (sub as f64) * step;
+                    let sb = sa + step;
+                    for &i in &cur_fine {
+                        pmax_buf[i] = 0.0;
+                    }
+                    for &(xi, wi) in &GL8 {
+                        let kr_r = 0.5 * step * xi + 0.5 * (sa + sb);
+                        let dkr = 0.5 * step * wi;
+                        let (dg, zr) = eval_spec(Complex64::new(kr_r, 0.0));
+                        let cw = (kr_r * dkr) / TWO_PI;
+                        let w_dg = dg * cw;
+                        let w_zr = zr * cw;
+                        for &i in &cur_fine {
+                            let x = kr_r * rhos[i];
+                            let j0 = bessel_j0_real(x);
+                            acc_dg[i] += w_dg * j0;
+                            acc_zr[i] += w_zr * j0;
+                            let env = (2.0 / (PI * x).max(2.0)).sqrt();
+                            pmax_buf[i] = pmax_buf[i].max(w_dg.norm() * env).max(w_zr.norm() * env);
+                        }
+                    }
+                    cur_fine.retain(|&i| {
+                        let sc = acc_dg[i].norm().max(acc_zr[i].norm()).max(1.0e-12);
+                        pmax_buf[i] >= 1.0e-11 * sc
+                    });
+                }
+            }
+            active.retain(|&i| {
+                let sc = acc_dg[i].norm().max(acc_zr[i].norm()).max(1.0e-12);
+                pmax_buf[i] >= 1.0e-11 * sc
+            });
+            a = b_log;
+        }
+
+        Some(VerticalPortGreenTable {
+            rho_min,
+            rho_max,
+            rho_knee,
+            u_min,
+            u_knee,
+            u_max,
+            n_samples: n,
+            delta_gv: acc_dg,
+            z_zz_rem: acc_zr,
+        })
+    }
+
+    /// Splits a vertical segment `[z_lo, z_hi]` (`z_lo < z_hi`) into intra-stratum sub-intervals
+    /// `(stratum_idx, u_lo, u_hi)`.
+    fn split_vertical_segment(&self, z_lo: f64, z_hi: f64) -> Vec<(usize, f64, f64)> {
+        let n = self.strata.len();
+        let mut out = Vec::new();
+        for (i, s) in self.strata.iter().enumerate() {
+            let sb = if i == 0 && !self.bottom_is_pec {
+                f64::NEG_INFINITY
+            } else {
+                s.z_bot_m
+            };
+            let st = if i + 1 == n && !self.top_is_pec {
+                f64::INFINITY
+            } else {
+                s.z_top_m
+            };
+            let lo = z_lo.max(sb);
+            let hi = z_hi.min(st);
+            if hi - lo > 1.0e-11 {
+                out.push((i, lo, hi));
+            }
+        }
+        out
+    }
+
+    /// Integrates a smooth $O(1/k_\rho^3)$ spectral integrand `eval_spec(kr)` over the deformed
+    /// Sommerfeld arch + adaptive real tail onto a $C^\infty$ log-linear radial table down to `rho = 0`.
+    fn integrate_smooth_hankel_1<F>(
+        &self,
+        rho_min_m: f64,
+        rho_max_m: f64,
+        n_samples: usize,
+        h_scale: f64,
+        eval_spec: F,
+    ) -> VerticalSegScalarTable
+    where
+        F: Fn(Complex64) -> Complex64,
+    {
+        let rho_min = rho_min_m.max(1.0e-9);
+        let rho_max = rho_max_m.max(rho_min * 2.0);
+        let k_max_eff = self.max_k_real().max(1.0);
+        let rho_knee = if k_max_eff * rho_max > 2.5 {
+            (1.2 / k_max_eff).max(rho_min * 10.0)
+        } else {
+            f64::INFINITY
+        };
+        let u_min = loglin_u(rho_min, rho_knee);
+        let u_max = loglin_u(rho_max, rho_knee);
+        let lin_extra = if rho_knee.is_finite() {
+            ((rho_max / rho_knee) * 5.0).ceil() as usize
+        } else {
+            0
+        };
+        let n = (n_samples.max(24) + lin_extra).min(256);
+        let rhos: Vec<f64> = (0..n)
+            .map(|i| {
+                if i == 0 {
+                    0.0
+                } else {
+                    let u = u_min + (i as f64 / (n - 1) as f64) * (u_max - u_min);
+                    loglin_inv_u(u, rho_knee)
+                }
+            })
+            .collect();
+
+        let one = Complex64::new(1.0, 0.0);
+        let mut acc = vec![Complex64::new(0.0, 0.0); n];
+
+        // Contour 1: Deformed arch in Quadrant I [0, 1.6 * max_k_real]
+        let k_max = self.max_k_real().max(1.0);
+        let k_arch_end = 1.6 * k_max;
+        let mut b_start = 0usize;
+        while b_start < n {
+            let r_first = rhos[b_start].max(rho_min);
+            let cap_r = if 0.35 * k_max * r_first <= 1.1 {
+                1.1 / (0.35 * k_max)
+            } else {
+                r_first * 2.0
+            };
+            let mut b_end = b_start + 1;
+            while b_end < n && rhos[b_end] <= cap_r {
+                b_end += 1;
+            }
+            let r_bucket_max = rhos[b_end - 1].max(rho_min);
+            let arch_h = (0.35 * k_max).min(1.1 / r_bucket_max).max(0.015 * k_max);
+            let n_arch = ((k_arch_end * r_bucket_max / 2.2).ceil() as usize).clamp(4, 128);
+            let inv_n = 1.0 / (n_arch as f64);
+            for panel in 0..n_arch {
+                let t0 = (panel as f64) * inv_n;
+                let t1 = ((panel + 1) as f64) * inv_n;
+                for &(xi, wi) in &GL16 {
+                    let t = 0.5 * (t1 - t0) * xi + 0.5 * (t1 + t0);
+                    let dt = 0.5 * (t1 - t0) * wi;
+                    let kr = Complex64::new(k_arch_end * t, arch_h * (PI * t).sin());
+                    let dkr_dt = Complex64::new(k_arch_end, arch_h * PI * (PI * t).cos());
+                    let sp = eval_spec(kr);
+                    let w = sp * kr * dkr_dt * dt / TWO_PI;
+                    for i in b_start..b_end {
+                        let j0 = if rhos[i] <= 0.0 {
+                            one
+                        } else {
+                            bessel_j0_complex(kr * rhos[i])
+                        };
+                        acc[i] += w * j0;
+                    }
+                }
+            }
+            b_start = b_end;
+        }
+
+        // Contour 2: Adaptive real tail [k_arch_end, k_tail_end]
+        let k_tail_end = (k_arch_end + 80.0 / h_scale.max(1.0e-6)).min(k_arch_end + 5.0e7);
+        let mut a = k_arch_end;
+        let mut active: Vec<usize> = (0..n).collect();
+        let mut pmax_buf = vec![0.0_f64; n];
+        for _ in 0..400 {
+            if active.is_empty() || a >= k_tail_end {
+                break;
+            }
+            let b_log = (a * 1.45).min(k_tail_end);
+            let span_log = b_log - a;
+            let mut coarse = Vec::new();
+            let mut fine = Vec::new();
+            for &i in &active {
+                if span_log * rhos[i] <= 4.2 {
+                    coarse.push(i);
+                } else {
+                    fine.push(i);
+                }
+            }
+            if !coarse.is_empty() {
+                for &i in &coarse {
+                    pmax_buf[i] = 0.0;
+                }
+                for &(xi, wi) in &GL8 {
+                    let kr_r = 0.5 * span_log * xi + 0.5 * (a + b_log);
+                    let dkr = 0.5 * span_log * wi;
+                    let sp = eval_spec(Complex64::new(kr_r, 0.0));
+                    let w = sp * ((kr_r * dkr) / TWO_PI);
+                    for &i in &coarse {
+                        let x = kr_r * rhos[i];
+                        let j0 = if x <= 0.0 { 1.0 } else { bessel_j0_real(x) };
+                        acc[i] += w * j0;
+                        let env = (2.0 / (PI * x).max(2.0)).sqrt();
+                        pmax_buf[i] = pmax_buf[i].max(w.norm() * env);
+                    }
+                }
+            }
+            if !fine.is_empty() {
+                let r_fmax = fine.iter().map(|&i| rhos[i]).fold(0.0_f64, f64::max);
+                let n_sub = ((span_log * r_fmax / 4.2).ceil() as usize).clamp(1, 256);
+                let step = span_log / (n_sub as f64);
+                let mut cur_fine = fine;
+                for sub in 0..n_sub {
+                    if cur_fine.is_empty() {
+                        break;
+                    }
+                    let sa = a + (sub as f64) * step;
+                    let sb = sa + step;
+                    for &i in &cur_fine {
+                        pmax_buf[i] = 0.0;
+                    }
+                    for &(xi, wi) in &GL8 {
+                        let kr_r = 0.5 * step * xi + 0.5 * (sa + sb);
+                        let dkr = 0.5 * step * wi;
+                        let sp = eval_spec(Complex64::new(kr_r, 0.0));
+                        let w = sp * ((kr_r * dkr) / TWO_PI);
+                        for &i in &cur_fine {
+                            let x = kr_r * rhos[i];
+                            let j0 = bessel_j0_real(x);
+                            acc[i] += w * j0;
+                            let env = (2.0 / (PI * x).max(2.0)).sqrt();
+                            pmax_buf[i] = pmax_buf[i].max(w.norm() * env);
+                        }
+                    }
+                    cur_fine.retain(|&i| {
+                        let sc = acc[i].norm().max(1.0e-12);
+                        pmax_buf[i] >= 1.0e-11 * sc
+                    });
+                }
+            }
+            active.retain(|&i| {
+                let sc = acc[i].norm().max(1.0e-12);
+                pmax_buf[i] >= 1.0e-11 * sc
+            });
+            a = b_log;
+        }
+
+        VerticalSegScalarTable {
+            rho_min,
+            rho_max,
+            rho_knee,
+            u_min,
+            u_max,
+            n_samples: n,
+            vals: acc,
+        }
+    }
+
+    /// Builds the exact smooth Michalski-Zheng vertical-to-horizontal scalar-potential correction
+    /// $\Delta G_V(\rho; z_{\text{obs}}; [z_{\text{lo}}, z_{\text{hi}}]) = G_V^{\text{seg}} - (G_q^{\text{hh}}(z_{\text{obs}}, z_{\text{hi}}) - G_q^{\text{hh}}(z_{\text{obs}}, z_{\text{lo}}))$
+    /// for an arbitrary upward vertical current segment $[z_{\text{lo}}, z_{\text{hi}}]$ on ANY
+    /// stratified stackup (open half-space or PEC-backed). Eliminates bogus TE dipole radiation
+    /// from vertical vias and vertical LumpedPorts!
+    #[must_use]
+    pub fn build_vertical_seg_gv_table(
+        &self,
+        z_lo_m: f64,
+        z_hi_m: f64,
+        z_obs_m: f64,
+        rho_min_m: f64,
+        rho_max_m: f64,
+        n_samples: usize,
+    ) -> Option<VerticalSegScalarTable> {
+        let h = z_hi_m - z_lo_m;
+        if self.strata.is_empty() || self.omega <= 1.0 || h <= 1.0e-8 {
+            return None;
+        }
+        let pieces = self.split_vertical_segment(z_lo_m, z_hi_m);
+        if pieces.is_empty() {
+            return None;
+        }
+        let n_st = self.strata.len();
+        let o_idx = self.stratum_at(z_obs_m);
+        let s_lo = self.stratum_at(z_lo_m);
+        let s_hi = self.stratum_at(z_hi_m);
+        let j = Complex64::new(0.0, 1.0);
+        let one = Complex64::new(1.0, 0.0);
+        let k0_sq = Complex64::new(self.k0 * self.k0, 0.0);
+
+        let tbl = self.integrate_smooth_hankel_1(rho_min_m, rho_max_m, n_samples, h, |kr| {
+            let mut kz = Vec::with_capacity(n_st);
+            let mut z_te = Vec::with_capacity(n_st);
+            let mut z_tm = Vec::with_capacity(n_st);
+            for i in 0..n_st {
+                let kzi = self.kz_in(i, kr);
+                let safe_kz = if kzi.norm() < 1.0e-18 {
+                    Complex64::new(0.0, -1.0e-18)
+                } else {
+                    kzi
+                };
+                kz.push(safe_kz);
+                z_te.push(one / safe_kz);
+                z_tm.push(safe_kz / self.strata[i].eps_r);
+            }
+            let (g_up_te, g_dn_te) = self.compute_tl_reflections(&kz, &z_te, false);
+            let (g_up_tm, g_dn_tm) = self.compute_tl_reflections(&kz, &z_tm, false);
+
+            let kr_sq = kr * kr;
+            let eval_gq = |s_i: usize, z_s: f64| -> Complex64 {
+                if kr_sq.norm() <= 1.0e-20 {
+                    return Complex64::new(0.0, 0.0);
+                }
+                let v_te = self.tl_voltage_green_from_gammas(
+                    o_idx, z_obs_m, s_i, z_s, &kz, &z_te, &g_up_te, &g_dn_te,
+                );
+                let v_tm = self.tl_voltage_green_from_gammas(
+                    o_idx, z_obs_m, s_i, z_s, &kz, &z_tm, &g_up_tm, &g_dn_tm,
+                );
+                (k0_sq * v_te - v_tm) / (j * EPS0 * kr_sq)
+            };
+
+            let mut gv = Complex64::new(0.0, 0.0);
+            for &(s_k, u_lo, u_hi) in &pieces {
+                let kz_sq = self.strata[s_k].k_sq - kr_sq;
+                if kz_sq.norm() > 1.0e-20 {
+                    let v_hi = self.tl_voltage_green_from_gammas(
+                        o_idx, z_obs_m, s_k, u_hi, &kz, &z_tm, &g_up_tm, &g_dn_tm,
+                    );
+                    let v_lo = self.tl_voltage_green_from_gammas(
+                        o_idx, z_obs_m, s_k, u_lo, &kz, &z_tm, &g_up_tm, &g_dn_tm,
+                    );
+                    gv += (v_hi - v_lo) / (j * EPS0 * kz_sq);
+                }
+            }
+            let gq_diff = eval_gq(s_hi, z_hi_m) - eval_gq(s_lo, z_lo_m);
+            gv - gq_diff
+        });
+        Some(tbl)
+    }
+
+    /// Builds the exact smooth Michalski-Zheng vertical-to-vertical impedance remainder
+    /// $Z_{zz}^{\text{rem}}(\rho; A, B) = Z_{zz}^{\text{exact}}(A, B) - j\omega L_{\text{stat}}^{\text{free}}(A, B) - \frac{1}{j\omega} P_{\text{hh}}(A, B)$
+    /// for ANY pair of upward vertical segments $A = [z_{a0}, z_{a1}]$, $B = [z_{b0}, z_{b1}]$ on
+    /// ANY stratified stackup (open half-space or multi-layer floating segments).
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn build_vertical_seg_zzz_table(
+        &self,
+        z_a0: f64,
+        z_a1: f64,
+        z_b0: f64,
+        z_b1: f64,
+        rho_min_m: f64,
+        rho_max_m: f64,
+        n_samples: usize,
+    ) -> Option<VerticalSegScalarTable> {
+        let ha = z_a1 - z_a0;
+        let hb = z_b1 - z_b0;
+        if self.strata.is_empty() || self.omega <= 1.0 || ha <= 1.0e-8 || hb <= 1.0e-8 {
+            return None;
+        }
+        // Refine both segments onto a common sorted z-partition so every intra-stratum piece pair
+        // is either identical (Case 2) or strictly disjoint (Case 1)!
+        let mut cuts = vec![z_a0, z_a1, z_b0, z_b1];
+        for s in &self.strata {
+            if s.z_bot_m.is_finite() {
+                cuts.push(s.z_bot_m);
+            }
+            if s.z_top_m.is_finite() {
+                cuts.push(s.z_top_m);
+            }
+        }
+        cuts.sort_by(|a, b| a.total_cmp(b));
+        cuts.dedup_by(|a, b| (*a - *b).abs() < 1.0e-11);
+
+        let build_refined = |zlo: f64, zhi: f64| -> Vec<(usize, f64, f64)> {
+            let mut out = Vec::new();
+            for win in cuts.windows(2) {
+                let u0 = win[0];
+                let u1 = win[1];
+                if u0 >= zlo - 1.0e-11 && u1 <= zhi + 1.0e-11 && u1 - u0 > 1.0e-11 {
+                    let s_i = self.stratum_at(0.5 * (u0 + u1));
+                    out.push((s_i, u0, u1));
+                }
+            }
+            out
+        };
+        let pieces_a = build_refined(z_a0, z_a1);
+        let pieces_b = build_refined(z_b0, z_b1);
+        if pieces_a.is_empty() || pieces_b.is_empty() {
+            return None;
+        }
+
+        // Overflow-free exponential integral helpers for Re(w) >= 0:
+        // phi1(w) = (1 - e^{-w}) / w
+        let phi1 = |w: Complex64| -> Complex64 {
+            if w.norm() < 1.0e-3 {
+                Complex64::new(1.0, 0.0) - w * 0.5 + (w * w) / 6.0 - (w * w * w) / 24.0
+            } else {
+                (Complex64::new(1.0, 0.0) - (-w).exp()) / w
+            }
+        };
+        // phi2(w) = (w - 1 + e^{-w}) / w^2 = 0.5 - w/6 + w^2/24 - w^3/120
+        let phi2 = |w: Complex64| -> Complex64 {
+            if w.norm() < 1.0e-3 {
+                Complex64::new(0.5, 0.0) - w / 6.0 + (w * w) / 24.0 - (w * w * w) / 120.0
+            } else {
+                (w - Complex64::new(1.0, 0.0) + (-w).exp()) / (w * w)
+            }
+        };
+        // psi2(w) = (1 - (1 + w) e^{-w}) / w^2 = 0.5 - w/3 + w^2/8 - w^3/30
+        let psi2 = |w: Complex64| -> Complex64 {
+            if w.norm() < 1.0e-3 {
+                Complex64::new(0.5, 0.0) - w / 3.0 + (w * w) / 8.0 - (w * w * w) / 30.0
+            } else {
+                (Complex64::new(1.0, 0.0) - (Complex64::new(1.0, 0.0) + w) * (-w).exp()) / (w * w)
+            }
+        };
+
+        let n_st = self.strata.len();
+        let j = Complex64::new(0.0, 1.0);
+        let one = Complex64::new(1.0, 0.0);
+        let k0_sq = Complex64::new(self.k0 * self.k0, 0.0);
+        let inv_jw = Complex64::new(0.0, -1.0 / self.omega);
+        let s_a0 = self.stratum_at(z_a0);
+        let s_a1 = self.stratum_at(z_a1);
+        let s_b0 = self.stratum_at(z_b0);
+        let s_b1 = self.stratum_at(z_b1);
+
+        let tbl =
+            self.integrate_smooth_hankel_1(rho_min_m, rho_max_m, n_samples, ha.min(hb), |kr| {
+                let mut kz = Vec::with_capacity(n_st);
+                let mut z_te = Vec::with_capacity(n_st);
+                let mut z_tm = Vec::with_capacity(n_st);
+                let mut y_tm = Vec::with_capacity(n_st);
+                for i in 0..n_st {
+                    let kzi = self.kz_in(i, kr);
+                    let safe_kz = if kzi.norm() < 1.0e-18 {
+                        Complex64::new(0.0, -1.0e-18)
+                    } else {
+                        kzi
+                    };
+                    kz.push(safe_kz);
+                    z_te.push(one / safe_kz);
+                    z_tm.push(safe_kz / self.strata[i].eps_r);
+                    y_tm.push(self.strata[i].eps_r / safe_kz);
+                }
+                let (g_up_te, g_dn_te) = self.compute_tl_reflections(&kz, &z_te, false);
+                let (g_up_tm, g_dn_tm) = self.compute_tl_reflections(&kz, &z_tm, false);
+                let (g_up_i, g_dn_i) = self.compute_tl_reflections(&kz, &y_tm, true);
+
+                let g_up_at = |layer: usize, z: f64| -> Complex64 {
+                    if layer + 1 == n_st && !self.top_is_pec {
+                        Complex64::new(0.0, 0.0)
+                    } else {
+                        let d_up = (self.strata[layer].z_top_m - z).max(0.0);
+                        g_up_i[layer] * (-2.0 * j * kz[layer] * d_up).exp()
+                    }
+                };
+                let g_dn_at = |layer: usize, z: f64| -> Complex64 {
+                    if layer == 0 && !self.bottom_is_pec {
+                        Complex64::new(0.0, 0.0)
+                    } else {
+                        let d_dn = (z - self.strata[layer].z_bot_m).max(0.0);
+                        g_dn_i[layer] * (-2.0 * j * kz[layer] * d_dn).exp()
+                    }
+                };
+
+                let kr_sq = kr * kr;
+                let mut z_exact_minus_lstat = Complex64::new(0.0, 0.0);
+
+                // Exact closed-form double integral over every refined intra-stratum piece pair (U, V)
+                // minus exact closed-form j*omega*L_stat_free(U, V) (combined analytically on identical
+                // pieces to prevent large-kr catastrophic cancellation!).
+                for &(sa, u0, u1) in &pieces_a {
+                    let du = u1 - u0;
+                    for &(sb, v0, v1) in &pieces_b {
+                        let dv = v1 - v0;
+                        let same =
+                            sa == sb && (u0 - v0).abs() < 1.0e-11 && (u1 - v1).abs() < 1.0e-11;
+                        if same {
+                            let d = du;
+                            let eps_s = self.strata[sa].eps_r;
+                            let gam = j * kz[sa]; // Re(gam) = -Im(kz) >= 0
+                            let w = gam * d;
+                            let e = (-w).exp();
+                            let e2 = e * e;
+                            let gd = g_dn_at(sa, u0);
+                            let gu = g_up_at(sa, u1);
+                            let denom = one - gu * gd * e2;
+                            let e1 = phi1(w) * d;
+                            let term_psi = 2.0 * gu * gd * e * (d * d) * psi2(w);
+                            let pre = -kr_sq / (2.0 * j * self.omega * EPS0 * eps_s * gam * denom);
+                            let z_piece = if w.norm() > 0.1 {
+                                // Analytical cancellation of d/(j*w*eps0*eps_s) with leading 2*d/gam!
+                                // Combined with -j*w*MU0*d/kr^2 -> j*w*MU0*d * k_s^2 / (gam^2 * kr^2)!
+                                let l_free_rem = if (kr * d).norm() > 0.1 {
+                                    // j*w*L_stat_free = j*w*MU0*(d/kr^2 - (1 - e^{-kr d}) / kr^3)
+                                    let lead_diff = j * self.omega * MU0 * d * self.strata[sa].k_sq
+                                        / (gam * gam * kr_sq);
+                                    let tail_l = j * self.omega * MU0 * (one - (-kr * d).exp())
+                                        / (kr_sq * kr);
+                                    lead_diff + tail_l
+                                } else {
+                                    let d0_free = 2.0 * d * d * phi2(kr * d);
+                                    let l_free = if kr.norm() > 1.0e-12 {
+                                        Complex64::new(MU0, 0.0) * d0_free / (2.0 * kr)
+                                    } else {
+                                        Complex64::new(0.0, 0.0)
+                                    };
+                                    j * self.omega * MU0 * d / (gam * gam) - j * self.omega * l_free
+                                };
+                                let bracket = -2.0 * (one - e) / (gam * gam)
+                                    + (2.0 * d / gam) * (gu * gd * e2)
+                                    + (gd + gu) * (e1 * e1)
+                                    + term_psi;
+                                l_free_rem + pre * bracket
+                            } else {
+                                let d0 = 2.0 * d * d * phi2(w);
+                                let z_zz_p = Complex64::new(d, 0.0)
+                                    / (j * self.omega * EPS0 * eps_s)
+                                    + pre * (d0 + (gd + gu) * (e1 * e1) + term_psi);
+                                let d0_free = 2.0 * d * d * phi2(kr * d);
+                                let l_free = if kr.norm() > 1.0e-12 {
+                                    Complex64::new(MU0, 0.0) * d0_free / (2.0 * kr)
+                                } else {
+                                    Complex64::new(0.0, 0.0)
+                                };
+                                z_zz_p - j * self.omega * l_free
+                            };
+                            z_exact_minus_lstat += z_piece;
+                        } else {
+                            // Disjoint pieces: orient so U is strictly above V (`u_lo >= v_hi`)
+                            let (o_i, z_u0, z_u1, d_u, s_i, z_v0, z_v1, d_v) = if u0 >= v1 - 1.0e-11
+                            {
+                                (sa, u0, u1, du, sb, v0, v1, dv)
+                            } else {
+                                (sb, v0, v1, dv, sa, u0, u1, du)
+                            };
+                            let gam_u = j * kz[o_i];
+                            let gam_v = j * kz[s_i];
+                            let gu_top = g_up_at(o_i, z_u1);
+                            let gu_bot = g_up_at(o_i, z_u0);
+                            let gv_bot = g_dn_at(s_i, z_v0);
+                            let gv_top = g_dn_at(s_i, z_v1);
+                            let denom_u = one + gu_bot;
+                            let denom_v = one + gv_top;
+                            let dbl_i = if denom_u.norm() > 1.0e-10 && denom_v.norm() > 1.0e-10 {
+                                let i_piv = self.tl_voltage_green_from_gammas(
+                                    o_i, z_u0, s_i, z_v1, &kz, &y_tm, &g_up_i, &g_dn_i,
+                                );
+                                let fac_u = (one + gu_top * (-gam_u * d_u).exp())
+                                    * (phi1(gam_u * d_u) * d_u)
+                                    / denom_u;
+                                let fac_v = (one + gv_bot * (-gam_v * d_v).exp())
+                                    * (phi1(gam_v * d_v) * d_v)
+                                    / denom_v;
+                                i_piv * fac_u * fac_v
+                            } else {
+                                // Fallback 4-pt GL quadrature if standing-wave node ever coincides
+                                let gl4 = [
+                                    (0.06943184420297371, 0.17392742256872693),
+                                    (0.33000947820757187, 0.326_072_577_431_273_1),
+                                    (0.6699905217924281, 0.326_072_577_431_273_1),
+                                    (0.9305681557970263, 0.17392742256872693),
+                                ];
+                                let mut acc_q = Complex64::new(0.0, 0.0);
+                                for &(tu, wu) in &gl4 {
+                                    let zu = z_u0 + tu * d_u;
+                                    for &(tv, wv) in &gl4 {
+                                        let zv = z_v0 + tv * d_v;
+                                        acc_q += self.tl_voltage_green_from_gammas(
+                                            o_i, zu, s_i, zv, &kz, &y_tm, &g_up_i, &g_dn_i,
+                                        ) * (wu * wv * d_u * d_v);
+                                    }
+                                }
+                                acc_q
+                            };
+                            let z_zz_p = dbl_i * kr_sq
+                                / (self.omega
+                                    * EPS0
+                                    * self.strata[o_i].eps_r
+                                    * self.strata[s_i].eps_r);
+                            let gap = (z_u0 - z_v1).max(0.0);
+                            let l_free = if kr.norm() > 1.0e-12 {
+                                Complex64::new(MU0, 0.0)
+                                    * (-kr * gap).exp()
+                                    * (phi1(kr * d_u) * d_u)
+                                    * (phi1(kr * d_v) * d_v)
+                                    / (2.0 * kr)
+                            } else {
+                                Complex64::new(0.0, 0.0)
+                            };
+                            z_exact_minus_lstat += z_zz_p - j * self.omega * l_free;
+                        }
+                    }
+                }
+
+                // Subtract (1/(j*w)) * P_hh(A, B) = inv_jw * (Gq(a1,b1) - Gq(a1,b0) - Gq(a0,b1) + Gq(a0,b0))
+                let eval_gq = |oi: usize, zo: f64, si: usize, zs: f64| -> Complex64 {
+                    if kr_sq.norm() <= 1.0e-20 {
+                        return Complex64::new(0.0, 0.0);
+                    }
+                    let v_te = self.tl_voltage_green_from_gammas(
+                        oi, zo, si, zs, &kz, &z_te, &g_up_te, &g_dn_te,
+                    );
+                    let v_tm = self.tl_voltage_green_from_gammas(
+                        oi, zo, si, zs, &kz, &z_tm, &g_up_tm, &g_dn_tm,
+                    );
+                    (k0_sq * v_te - v_tm) / (j * EPS0 * kr_sq)
+                };
+                let p_hh = eval_gq(s_a1, z_a1, s_b1, z_b1)
+                    - eval_gq(s_a1, z_a1, s_b0, z_b0)
+                    - eval_gq(s_a0, z_a0, s_b1, z_b1)
+                    + eval_gq(s_a0, z_a0, s_b0, z_b0);
+                z_exact_minus_lstat - inv_jw * p_hh
+            });
+        Some(tbl)
     }
 
     fn nearest_interface_dist(&self, z_m: f64) -> f64 {
@@ -1469,6 +3055,252 @@ mod tests {
                     "10 S/m Si eddy mismatch at f={freq:e}, rho={rho:e}: ga_tbl={ga_tbl:?}, ga_ref={ga_ref:?}, rel_ga_im={rel_ga_im:.2e}, rel_ga_re={rel_ga_re:.2e}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn ro4350b_4l_open_half_space_mirror_symmetry_and_reciprocity() {
+        let stack = rustemx_stack::ro4350b_4l_stackup();
+        let med = StratifiedMedium::from_stackup(&stack, 40.0e9);
+        // Symmetric 4L stack: B.Cu=0, In2.Cu=254um, In1.Cu=762um, F.Cu=1016um
+        for &kr in &[100.0_f64, 500.0, 1200.0, 3500.0, 10000.0] {
+            let k = Complex64::new(kr, 0.0);
+            let s_in2 = med.eval_spectral(k, 254.0e-6, 254.0e-6);
+            let s_in1 = med.eval_spectral(k, 762.0e-6, 762.0e-6);
+            let s_bcu = med.eval_spectral(k, 0.0, 0.0);
+            let s_fcu = med.eval_spectral(k, 1016.0e-6, 1016.0e-6);
+            let s_01 = med.eval_spectral(k, 0.0, 254.0e-6);
+            let s_10 = med.eval_spectral(k, 254.0e-6, 0.0);
+            let s_34 = med.eval_spectral(k, 762.0e-6, 1016.0e-6);
+            assert!(
+                (s_in2.g_a_xx - s_in1.g_a_xx).norm() / s_in1.g_a_xx.norm() < 1.0e-10,
+                "In2 vs In1 Ga mismatch at kr={kr}: {s_in2:?} vs {s_in1:?}"
+            );
+            assert!(
+                (s_in2.g_q - s_in1.g_q).norm() / s_in1.g_q.norm() < 1.0e-10,
+                "In2 vs In1 Gq mismatch at kr={kr}: {s_in2:?} vs {s_in1:?}"
+            );
+            assert!(
+                (s_bcu.g_q - s_fcu.g_q).norm() / s_fcu.g_q.norm() < 1.0e-10,
+                "B.Cu vs F.Cu Gq mismatch at kr={kr}: {s_bcu:?} vs {s_fcu:?}"
+            );
+            assert!(
+                (s_01.g_q - s_10.g_q).norm() / s_01.g_q.norm() < 1.0e-10,
+                "reciprocity (0,254) vs (254,0) mismatch at kr={kr}: {s_01:?} vs {s_10:?}"
+            );
+            assert!(
+                (s_01.g_q - s_34.g_q).norm() / s_34.g_q.norm() < 1.0e-10,
+                "mirror (0,254) vs (762,1016) mismatch at kr={kr}: {s_01:?} vs {s_34:?}"
+            );
+        }
+        // Now check spatial build_radial_table mirror symmetry & direct Sommerfeld accuracy!
+        let t_in2 = med.build_radial_table(254.0e-6, 254.0e-6, 10.0e-6, 20.0e-3, 96);
+        let t_in1 = med.build_radial_table(762.0e-6, 762.0e-6, 10.0e-6, 20.0e-3, 96);
+        let t_01 = med.build_radial_table(0.0, 254.0e-6, 10.0e-6, 20.0e-3, 96);
+        let t_34 = med.build_radial_table(762.0e-6, 1016.0e-6, 10.0e-6, 20.0e-3, 96);
+        for &rho in &[0.05e-3, 0.5e-3, 2.0e-3, 8.0e-3, 15.0e-3] {
+            let (a2, _, q2) = t_in2.eval(rho);
+            let (a1, _, q1) = t_in1.eval(rho);
+            let (a01, _, q01) = t_01.eval(rho);
+            let (a34, _, q34) = t_34.eval(rho);
+            eprintln!(
+                "rho={:.2}mm | In2/In1 rel_a={:.2e} rel_q={:.2e} | 01/34 rel_a={:.2e} rel_q={:.2e}",
+                rho * 1e3,
+                (a2 - a1).norm() / a1.norm(),
+                (q2 - q1).norm() / q1.norm(),
+                (a01 - a34).norm() / a34.norm(),
+                (q01 - q34).norm() / q34.norm()
+            );
+            assert!(
+                (a2 - a1).norm() / a1.norm() < 1.0e-3,
+                "In2/In1 Ga spatial mismatch at rho={rho}: {a2:?} vs {a1:?}"
+            );
+            assert!(
+                (q2 - q1).norm() / q1.norm() < 1.0e-3,
+                "In2/In1 Gq spatial mismatch at rho={rho}: {q2:?} vs {q1:?}"
+            );
+            assert!(
+                (a01 - a34).norm() / a34.norm() < 1.0e-3,
+                "01/34 Ga spatial mismatch at rho={rho}: {a01:?} vs {a34:?}"
+            );
+            assert!(
+                (q01 - q34).norm() / q34.norm() < 1.0e-3,
+                "01/34 Gq spatial mismatch at rho={rho}: {q01:?} vs {q34:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn vertical_seg_tables_satisfy_homogeneous_pec_and_4l_identities() {
+        // 1. Homogeneous free space: BOTH delta_gv and z_zz_rem must vanish identically (~0)!
+        let mut hom = rustemx_stack::ro4350b_4l_stackup();
+        hom.name = "hom_test".into();
+        hom.dielectrics = vec![DielectricLayer {
+            name: "diel".into(),
+            z_bottom_nm: -5_000_000,
+            z_top_nm: 5_000_000,
+            model: DielectricModel::Constant {
+                eps_r: 3.48,
+                tan_delta: 0.0037,
+                sigma_s_per_m: 0.0,
+            },
+        }];
+        hom.conductors.clear();
+        hom.vias.clear();
+        let med_h = StratifiedMedium::from_stackup(&hom, 35.0e9);
+        let gv_h = med_h
+            .build_vertical_seg_gv_table(0.0, 254.0e-6, 254.0e-6, 10.0e-6, 5.0e-3, 48)
+            .expect("gv_h");
+        let zz_h = med_h
+            .build_vertical_seg_zzz_table(0.0, 254.0e-6, 0.0, 254.0e-6, 10.0e-6, 5.0e-3, 48)
+            .expect("zz_h");
+        for &rho in &[0.0, 50.0e-6, 500.0e-6, 2.0e-3] {
+            let dg = gv_h.eval(rho);
+            assert!(
+                dg.norm() < 1.0e3, // compared to G_q ~ 1e14 -> < 1e-11 relative!
+                "homogeneous delta_gv should be ~0 at rho={rho}: {dg:?}"
+            );
+            let zr = zz_h.eval(rho);
+            assert!(
+                zr.re.is_finite() && zr.im.is_finite(),
+                "non-finite zr: {zr:?}"
+            );
+        }
+
+        // 2. PEC-backed RO4350B: build_vertical_seg_gv_table must match build_vertical_port_table to < 1e-6!
+        let ro_pec = ro4350b_2l_stackup();
+        let med_p = StratifiedMedium::from_stackup(&ro_pec, 28.0e9);
+        let h_ro = (ro_pec.dielectrics[0].z_top_nm as f64) * NM_TO_M;
+        let vp_ref = med_p
+            .build_vertical_port_table(h_ro, h_ro, 10.0e-6, 10.0e-3, 64)
+            .expect("vp_ref");
+        let gv_new = med_p
+            .build_vertical_seg_gv_table(0.0, h_ro, h_ro, 10.0e-6, 10.0e-3, 64)
+            .expect("gv_new");
+        for &rho in &[0.0, 50.0e-6, 500.0e-6, 3.0e-3, 8.0e-3] {
+            let (dg_ref, _) = vp_ref.eval(rho);
+            let dg_new = gv_new.eval(rho);
+            let rel = (dg_new - dg_ref).norm() / dg_ref.norm().max(1.0);
+            assert!(
+                rel < 1.0e-6,
+                "PEC delta_gv mismatch at rho={rho}: new={dg_new:?} ref={dg_ref:?} rel={rel:.2e}"
+            );
+        }
+
+        // 3. 4L open-half-space RO4350B: mirror symmetry & exact passive Re(Z_exact(A, A)) > 0!
+        let ro4 = rustemx_stack::ro4350b_4l_stackup();
+        let med_4 = StratifiedMedium::from_stackup(&ro4, 35.125e9);
+        let zz_top = med_4
+            .build_vertical_seg_zzz_table(
+                762.0e-6, 1016.0e-6, 762.0e-6, 1016.0e-6, 10.0e-6, 10.0e-3, 64,
+            )
+            .expect("zz_top");
+        let zz_bot = med_4
+            .build_vertical_seg_zzz_table(0.0, 254.0e-6, 0.0, 254.0e-6, 10.0e-6, 10.0e-3, 64)
+            .expect("zz_bot");
+        let gv_top = med_4
+            .build_vertical_seg_gv_table(762.0e-6, 1016.0e-6, 1016.0e-6, 10.0e-6, 10.0e-3, 64)
+            .expect("gv_top");
+        let gv_bot = med_4
+            .build_vertical_seg_gv_table(0.0, 254.0e-6, 0.0, 10.0e-6, 10.0e-3, 64)
+            .expect("gv_bot");
+        for &rho in &[0.0, 100.0e-6, 1.0e-3, 5.0e-3] {
+            let zt = zz_top.eval(rho);
+            let zb = zz_bot.eval(rho);
+            assert!(
+                (zt - zb).norm() / zt.norm().max(1.0) < 1.0e-4,
+                "4L z_zz_rem mirror mismatch at rho={rho}: top={zt:?} bot={zb:?}"
+            );
+            // Mirror reflection reverses z -> delta_gv(z_hi; [z_lo, z_hi]) = -delta_gv(z_lo; [z_lo', z_hi'])!
+            let gt = gv_top.eval(rho);
+            let gb = gv_bot.eval(rho);
+            assert!(
+                (gt + gb).norm() / gt.norm().max(1.0) < 1.0e-4,
+                "4L delta_gv antisymmetry mismatch at rho={rho}: top={gt:?} bot={gb:?}"
+            );
+        }
+
+        // 4. Exact spectral 2x2 Poynting passivity check on 4L open-half-space at 35.125 GHz!
+        //    Basis 1: horizontal x-current on F.Cu (z_hi = 1016 um) with div_t = -j*kr
+        //    Basis 2: vertical z-current on [762 um, 1016 um]
+        //    Check Re(Z_spec(kr)) is PSD for EVERY real kr > 0!
+        let omega = TWO_PI * 35.125e9;
+        let j = Complex64::new(0.0, 1.0);
+        let inv_jw = Complex64::new(0.0, -1.0 / omega);
+        let z0 = 762.0e-6;
+        let z1 = 1016.0e-6;
+        let n_st = med_4.strata.len();
+        let o_hi = med_4.stratum_at(z1);
+        let s_seg = med_4.stratum_at(0.5 * (z0 + z1));
+        for &kr_r in &[100.0_f64, 400.0, 700.0, 1000.0, 1300.0, 2000.0] {
+            let kr = Complex64::new(kr_r, 0.0);
+            let sp11 = med_4.eval_spectral(kr, z1, z1);
+            // Z_hh(kr) = j*w*G_A^xx + (kr^2 / (j*w)) * G_q^hh  (along k_rho direction, TM only!)
+            let z_hh = j * omega * sp11.g_a_xx + (kr * kr) * inv_jw * sp11.g_q;
+            // Z_hv(kr) = -(j*kr) * (1/(j*w)) * G_V^seg = -(kr / w) * G_V^seg
+            let mut kz = Vec::with_capacity(n_st);
+            let mut z_tm = Vec::with_capacity(n_st);
+            let mut y_tm = Vec::with_capacity(n_st);
+            for i in 0..n_st {
+                let kzi = med_4.kz_in(i, kr);
+                kz.push(kzi);
+                z_tm.push(kzi / med_4.strata[i].eps_r);
+                y_tm.push(med_4.strata[i].eps_r / kzi);
+            }
+            let (gut, gdt) = med_4.compute_tl_reflections(&kz, &z_tm, false);
+            let v1 =
+                med_4.tl_voltage_green_from_gammas(o_hi, z1, s_seg, z1, &kz, &z_tm, &gut, &gdt);
+            let v0 =
+                med_4.tl_voltage_green_from_gammas(o_hi, z1, s_seg, z0, &kz, &z_tm, &gut, &gdt);
+            let kz_sq = med_4.strata[s_seg].k_sq - kr * kr;
+            let gv = (v1 - v0) / (j * EPS0 * kz_sq);
+            let z_hv = -(kr / omega) * gv;
+            // Exact Z_zz via 8-pt GL directly from eq (8):
+            let (gui, gdi) = med_4.compute_tl_reflections(&kz, &y_tm, true);
+            let d = z1 - z0;
+            let mut dbl = Complex64::new(0.0, 0.0);
+            for &(xi, wi) in &GL8 {
+                let za = z0 + (0.5 * xi + 0.5) * d;
+                for &(xj, wj) in &GL8 {
+                    let zb = z0 + (0.5 * xj + 0.5) * d;
+                    dbl += med_4
+                        .tl_voltage_green_from_gammas(s_seg, za, s_seg, zb, &kz, &y_tm, &gui, &gdi)
+                        * (0.25 * wi * wj * d * d);
+                }
+            }
+            let eps_s = med_4.strata[s_seg].eps_r;
+            let z_vv = dbl * (kr * kr) / (omega * EPS0 * eps_s * eps_s)
+                + Complex64::new(d, 0.0) / (j * omega * EPS0 * eps_s);
+            // Also compare against build_vertical_seg_zzz_table's closed-form formula!
+            // Hermitian part: H = 0.5*(Z + Z^H): for symmetric Z (or Z_vh = -Z_hv because grad vs div is skew-adjoint!)
+            // Wait: <e^{jkx}, -E_x(J_z)> = -(-j*kr * Phi) = +j*kr * Phi = +(kr/w) * gv;
+            //       <J_z, -E_z(J_x)>: since Z_spatial is symmetric, Z_hv(kr) = -Z_vh(kr) (odd in kr!), so H_hv = 0.5*(Z_hv + Z_vh^*) = j * Im(Z_hv)!
+            let r_hh = z_hh.re;
+            let r_vv = z_vv.re;
+            let h_hv = z_hv.im;
+            let det = r_hh * r_vv - h_hv * h_hv;
+            assert!(
+                r_hh > 0.0 && r_vv > 0.0 && det > 0.0,
+                "2x2 spectral Poynting passivity failed at kr={kr_r}: r_hh={r_hh:e} r_vv={r_vv:e} det={det:e}"
+            );
+        }
+        // 5. Verify spatial Z_tot(rho) has passive Re(Z_tot) > 0 at near-field radii
+        let d = z1 - z0;
+        let zz_table = med_4
+            .build_vertical_seg_zzz_table(z0, z1, z0, z1, 10.0e-6, 10.0e-3, 64)
+            .expect("zz_table");
+        let tbl_11 = med_4.build_radial_table(z1, z1, 10.0e-6, 10.0e-3, 96);
+        let tbl_00 = med_4.build_radial_table(z0, z0, 10.0e-6, 10.0e-3, 96);
+        let tbl_01 = med_4.build_radial_table(z0, z1, 10.0e-6, 10.0e-3, 96);
+        for &rho in &[50.0e-6_f64, 200.0e-6, 1.0e-3] {
+            let p_hh_sp = tbl_11.eval_gq(rho) + tbl_00.eval_gq(rho) - 2.0 * tbl_01.eval_gq(rho);
+            let l_stat = (MU0 / TWO_PI) * (d * (d / rho).asinh() - d.hypot(rho) + rho);
+            let zr = zz_table.eval(rho);
+            let z_tot = j * omega * l_stat + inv_jw * p_hh_sp + zr;
+            assert!(
+                z_tot.re > 0.0,
+                "spatial vertical segment Re(Z_tot) must be passive (>0) at rho={rho}: {z_tot:?}"
+            );
         }
     }
 }

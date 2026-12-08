@@ -28,4 +28,7 @@ pub use touchstone::{
     TouchstoneFormat, format_touchstone, parse_touchstone_str, read_touchstone_file,
     write_touchstone_file,
 };
-pub use vector_fit::{RationalModel, VectorFitConfig, vector_fit_network};
+pub use vector_fit::{
+    HamiltonianPassivityReport, RationalModel, VectorFitConfig, check_hamiltonian_passivity,
+    vector_fit_network,
+};
