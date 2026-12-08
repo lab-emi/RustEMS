@@ -1,0 +1,143 @@
+{
+  "schema": "rustemx.ports.v1",
+  "ports": [
+    {
+      "name": "L1_A",
+      "kind": "edge",
+      "z0_ohm": 50.0,
+      "positive": {
+        "mode": "coordinate",
+        "layer": "TopMetal2",
+        "x_mm": -0.205558,
+        "y_mm": -0.113149,
+        "width_mm": 0.006,
+        "direction_deg": 270.0,
+        "net": "L1_A"
+      },
+      "negative": {
+        "mode": "coordinate",
+        "layer": "Metal1",
+        "x_mm": -0.205558,
+        "y_mm": -0.113149,
+        "width_mm": 0.006,
+        "direction_deg": 270.0,
+        "net": "GND_REF"
+      }
+    },
+    {
+      "name": "L1_B",
+      "kind": "edge",
+      "z0_ohm": 50.0,
+      "positive": {
+        "mode": "coordinate",
+        "layer": "TopMetal1",
+        "x_mm": -0.26525699999999997,
+        "y_mm": -0.113149,
+        "width_mm": 0.006,
+        "direction_deg": 270.0,
+        "net": "L1_B"
+      },
+      "negative": {
+        "mode": "coordinate",
+        "layer": "Metal1",
+        "x_mm": -0.26525699999999997,
+        "y_mm": -0.113149,
+        "width_mm": 0.006,
+        "direction_deg": 270.0,
+        "net": "GND_REF"
+      }
+    },
+    {
+      "name": "L2_A",
+      "kind": "edge",
+      "z0_ohm": 50.0,
+      "positive": {
+        "mode": "coordinate",
+        "layer": "TopMetal2",
+        "x_mm": 0.034442,
+        "y_mm": -0.113149,
+        "width_mm": 0.006,
+        "direction_deg": 270.0,
+        "net": "L2_A"
+      },
+      "negative": {
+        "mode": "coordinate",
+        "layer": "Metal1",
+        "x_mm": 0.034442,
+        "y_mm": -0.113149,
+        "width_mm": 0.006,
+        "direction_deg": 270.0,
+        "net": "GND_REF"
+      }
+    },
+    {
+      "name": "L2_B",
+      "kind": "edge",
+      "z0_ohm": 50.0,
+      "positive": {
+        "mode": "coordinate",
+        "layer": "TopMetal1",
+        "x_mm": -0.025256999999999998,
+        "y_mm": -0.113149,
+        "width_mm": 0.006,
+        "direction_deg": 270.0,
+        "net": "L2_B"
+      },
+      "negative": {
+        "mode": "coordinate",
+        "layer": "Metal1",
+        "x_mm": -0.025256999999999998,
+        "y_mm": -0.113149,
+        "width_mm": 0.006,
+        "direction_deg": 270.0,
+        "net": "GND_REF"
+      }
+    },
+    {
+      "name": "L3_A",
+      "kind": "edge",
+      "z0_ohm": 50.0,
+      "positive": {
+        "mode": "coordinate",
+        "layer": "TopMetal2",
+        "x_mm": 0.27444199999999996,
+        "y_mm": -0.113149,
+        "width_mm": 0.006,
+        "direction_deg": 270.0,
+        "net": "L3_A"
+      },
+      "negative": {
+        "mode": "coordinate",
+        "layer": "Metal1",
+        "x_mm": 0.27444199999999996,
+        "y_mm": -0.113149,
+        "width_mm": 0.006,
+        "direction_deg": 270.0,
+        "net": "GND_REF"
+      }
+    },
+    {
+      "name": "L3_B",
+      "kind": "edge",
+      "z0_ohm": 50.0,
+      "positive": {
+        "mode": "coordinate",
+        "layer": "TopMetal1",
+        "x_mm": 0.214743,
+        "y_mm": -0.113149,
+        "width_mm": 0.006,
+        "direction_deg": 270.0,
+        "net": "L3_B"
+      },
+      "negative": {
+        "mode": "coordinate",
+        "layer": "Metal1",
+        "x_mm": 0.214743,
+        "y_mm": -0.113149,
+        "width_mm": 0.006,
+        "direction_deg": 270.0,
+        "net": "GND_REF"
+      }
+    }
+  ]
+}

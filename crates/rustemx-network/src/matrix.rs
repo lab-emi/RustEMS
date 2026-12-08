@@ -324,9 +324,9 @@ impl NetworkData {
             let (z_eff, k_coupling) = if self.num_ports == 1 {
                 let z = s_to_z(s, &self.z0_ohm)?;
                 (z.get(0, 0), None)
-            } else if self.num_ports == 2 {
+            } else if self.num_ports == 2 || self.num_ports == 3 {
                 // Differential series impedance Z_diff = Z11 + Z22 - Z12 - Z21
-                // and equivalently 1 / Y_series for a 2-port inductor/balun.
+                // (for 3-port center-tapped symmetric inductors, port 3 is the center tap).
                 let z = s_to_z(s, &self.z0_ohm)?;
                 let z_diff = z.get(0, 0) + z.get(1, 1) - z.get(0, 1) - z.get(1, 0);
                 let l11 = z.get(0, 0).im;
@@ -339,7 +339,7 @@ impl NetworkData {
                 };
                 (z_diff, k)
             } else {
-                // 4-port transformer: primary differential (ports 1-2), secondary differential (ports 3-4)
+                // >= 4-port transformer: primary differential (ports 1-2), secondary differential (ports 3-4)
                 let z = s_to_z(s, &self.z0_ohm)?;
                 let z_p = z.get(0, 0) + z.get(1, 1) - z.get(0, 1) - z.get(1, 0);
                 let z_s = z.get(2, 2) + z.get(3, 3) - z.get(2, 3) - z.get(3, 2);

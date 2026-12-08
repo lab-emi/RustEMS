@@ -39,12 +39,15 @@ use crate::error::{Result, SolverError};
 use crate::layered_green::{RadialGreenTable, StratifiedMedium};
 use crate::mpie::{
     build_mpie_model, compute_model_radial_bounds, mpie_branch_mutual_inductance,
-    mpie_branch_self_inductance, mpie_panel_mutual_potential, mpie_panel_self_potential,
+    mpie_branch_self_inductance, mpie_far_blend_weight, mpie_panel_mutual_potential,
+    mpie_panel_self_potential,
 };
 use crate::peec::{
-    PeecBranch, PeecModel, PeecNode, branch_internal_impedance, branch_mutual_inductance_free,
-    branch_self_inductance_ext, branch_substrate_delta_inductance, build_peec_model,
-    compute_vertical_port_inductance, panel_mutual_potential, panel_self_potential,
+    PeecBranch, PeecModel, PeecNode, SurfacePanel, assemble_condensed_p_matrix,
+    branch_internal_impedance, branch_mutual_inductance_free, branch_self_inductance_ext,
+    branch_substrate_delta_inductance, build_peec_model, build_surface_panels,
+    bundle_common_mode_reactance, compute_vertical_port_inductance, panel_mutual_potential,
+    panel_self_potential, surface_panel_mutual_potential, surface_panel_self_potential,
 };
 
 /// Axis along which a conductor shape's width is perturbed.
@@ -211,7 +214,32 @@ struct ForwardFreqState {
     i_b: Vec<Vec<Complex64>>,
     /// Nodal charge-current vectors `q[p] = e_p - A * I_b[p]` (`np` vectors of length `nn`).
     q_node: Vec<Vec<Complex64>>,
+    /// When 3D thick-metal surface panels are active: lifted 3D panel charges `L_lift * q_node[p]`
+    /// and the exact surface panels for zero-factorization reciprocal adjoint contraction.
+    panels: Option<Vec<SurfacePanel>>,
+    q_panel: Option<Vec<Vec<Complex64>>>,
     used_metal: bool,
+}
+
+fn collect_z_bits(model: &PeecModel) -> Vec<u64> {
+    let mut z_set = BTreeSet::new();
+    for n in &model.nodes {
+        z_set.insert(n.pos[2].to_bits());
+        if n.is_thick_3d && (n.z_top - n.z_bot) > 1.0e-9 {
+            let t = n.z_top - n.z_bot;
+            z_set.insert(n.z_bot.to_bits());
+            z_set.insert(n.z_top.to_bits());
+            if n.exposed_sidewalls.iter().any(|&e| e) {
+                for &(cf, _) in &crate::peec::SIDEWALL_Z_FRACS {
+                    z_set.insert((n.z_bot + cf * t).to_bits());
+                }
+            }
+        }
+    }
+    for b in &model.branches {
+        z_set.insert(b.mid[2].to_bits());
+    }
+    z_set.into_iter().collect()
 }
 
 /// Precomputed topology-invariant sparse geometric perturbation for a single parameter.
@@ -275,14 +303,7 @@ fn solve_model_with_adjoint(
     let mut device_info = ExecutionDeviceInfo::resolve(device_choice, nb, cfg.gpu_crossover_n);
     let allow_metal = device_info.gpu_used;
 
-    let mut z_set = BTreeSet::new();
-    for n in &model.nodes {
-        z_set.insert(n.pos[2].to_bits());
-    }
-    for b in &model.branches {
-        z_set.insert(b.mid[2].to_bits());
-    }
-    let z_bits: Vec<u64> = z_set.into_iter().collect();
+    let z_bits = collect_z_bits(model);
     let (_, rho_min, rho_max) = compute_model_radial_bounds(model);
     let h_scale = (rho_min * 20.0).max(1.0e-8);
 
@@ -468,17 +489,6 @@ pub fn verify_adjoint_vs_fd(
     let (_, rho_min, rho_max) = compute_model_radial_bounds(&model);
     let h_scale = (rho_min * 20.0).max(1.0e-8);
     let np = model.ports.len();
-    let collect_z_bits = |m: &PeecModel| -> Vec<u64> {
-        let mut s = BTreeSet::new();
-        for n in &m.nodes {
-            s.insert(n.pos[2].to_bits());
-        }
-        for b in &m.branches {
-            s.insert(b.mid[2].to_bits());
-        }
-        s.into_iter().collect()
-    };
-
     let mut report = Vec::with_capacity(params.len());
     for (ki, param) in params.iter().enumerate() {
         let mut max_abs = 0.0_f64;
@@ -486,22 +496,19 @@ pub fn verify_adjoint_vs_fd(
         let mut sign_ok = true;
 
         // Build full independent +/-h forward solves (full LU factorization at +h and -h!)
-        // sharing identical radial table bounds [rmin_both, rmax_both] so spline knots don't jitter.
+        // sharing the exact radial table bounds (rho_min, rho_max) of the forward solve so
+        // spline knot placement is 100% invariant between forward, adjoint, and FD!
         let (sc_p, sc_m, mod_p, mod_m, h) = build_fd_perturbed_pair(scene, &model, &param.kind)?;
         let zl_p = collect_z_bits(&mod_p);
         let zl_m = collect_z_bits(&mod_m);
-        let (_, rmin_p, rmax_p) = compute_model_radial_bounds(&mod_p);
-        let (_, rmin_m, rmax_m) = compute_model_radial_bounds(&mod_m);
-        let rmin_both = rmin_p.min(rmin_m).min(rho_min);
-        let rmax_both = rmax_p.max(rmax_m).max(rho_max);
         for (fi, &freq_hz) in freqs.iter().enumerate() {
             let st_p = solve_forward_state(
                 &sc_p,
                 &mod_p,
                 freq_hz,
                 &zl_p,
-                rmin_both,
-                rmax_both,
+                rho_min,
+                rho_max,
                 h_scale,
                 full_wave,
                 false,
@@ -512,8 +519,8 @@ pub fn verify_adjoint_vs_fd(
                 &mod_m,
                 freq_hz,
                 &zl_m,
-                rmin_both,
-                rmax_both,
+                rho_min,
+                rho_max,
                 h_scale,
                 full_wave,
                 false,
@@ -601,37 +608,49 @@ fn solve_forward_state(
     };
 
     // Assemble P(omega) using bit-exact cache keys (never quantize to 1 nm so FD & adjoint are C^inf smooth!)
-    let mut self_p_cache: BTreeMap<(u64, u64, u64, u64), Complex64> = BTreeMap::new();
-    let mut p_mat = vec![Complex64::new(0.0, 0.0); nn * nn];
-    for i in 0..nn {
-        let ni = &model.nodes[i];
-        let key = (
-            ni.pos[2].to_bits(),
-            ni.du.to_bits(),
-            ni.dv.to_bits(),
-            ni.wire_radius.to_bits(),
-        );
-        let pii = *self_p_cache.entry(key).or_insert_with(|| {
-            let tbl_ii = lookup_table(ni.pos[2], ni.pos[2]);
-            if full_wave {
-                mpie_panel_self_potential(ni, tbl_ii, h_scale)
-            } else {
-                panel_self_potential(ni, tbl_ii, h_scale)
+    let has_thick_3d = model.nodes.iter().any(|n| n.is_thick_3d);
+    let (p_mat, lift_state) = if has_thick_3d {
+        assemble_condensed_p_matrix(
+            &model.nodes,
+            model.panel_cache.as_ref(),
+            |za, zb| lookup_table(za, zb),
+            h_scale,
+            true,
+        )?
+    } else {
+        let mut self_p_cache: BTreeMap<(u64, u64, u64, u64), Complex64> = BTreeMap::new();
+        let mut p_mat = vec![Complex64::new(0.0, 0.0); nn * nn];
+        for i in 0..nn {
+            let ni = &model.nodes[i];
+            let key = (
+                ni.pos[2].to_bits(),
+                ni.du.to_bits(),
+                ni.dv.to_bits(),
+                ni.wire_radius.to_bits(),
+            );
+            let pii = *self_p_cache.entry(key).or_insert_with(|| {
+                let tbl_ii = lookup_table(ni.pos[2], ni.pos[2]);
+                if full_wave {
+                    mpie_panel_self_potential(ni, tbl_ii, h_scale)
+                } else {
+                    panel_self_potential(ni, tbl_ii, h_scale)
+                }
+            });
+            p_mat[i * nn + i] = pii;
+            for k in (i + 1)..nn {
+                let nk = &model.nodes[k];
+                let tbl_ik = lookup_table(ni.pos[2], nk.pos[2]);
+                let pik = if full_wave {
+                    mpie_panel_mutual_potential(ni, nk, tbl_ik, h_scale)
+                } else {
+                    panel_mutual_potential(ni, nk, tbl_ik, h_scale)
+                };
+                p_mat[i * nn + k] = pik;
+                p_mat[k * nn + i] = pik;
             }
-        });
-        p_mat[i * nn + i] = pii;
-        for k in (i + 1)..nn {
-            let nk = &model.nodes[k];
-            let tbl_ik = lookup_table(ni.pos[2], nk.pos[2]);
-            let pik = if full_wave {
-                mpie_panel_mutual_potential(ni, nk, tbl_ik, h_scale)
-            } else {
-                panel_mutual_potential(ni, nk, tbl_ik, h_scale)
-            };
-            p_mat[i * nn + k] = pik;
-            p_mat[k * nn + i] = pik;
         }
-    }
+        (p_mat, None)
+    };
 
     // Assemble Z_b(omega)
     let mut z_b = vec![Complex64::new(0.0, 0.0); nb * nb];
@@ -642,6 +661,11 @@ fn solve_forward_state(
             continue;
         }
         let z_int = branch_internal_impedance(bi, f_eff);
+        let dx_cm_ii = if !full_wave {
+            bundle_common_mode_reactance(bi, bi, f_eff)
+        } else {
+            0.0
+        };
         let tbl_ii = lookup_table(bi.mid[2], bi.mid[2]);
         if full_wave {
             let l_ii = mpie_branch_self_inductance(
@@ -660,8 +684,9 @@ fn solve_forward_state(
                 model.bottom_is_pec,
                 model.z_bot_m,
             );
-            z_b[i * nb + i] =
-                z_int + j * omega * (Complex64::new(model.l_free[i * nb + i], 0.0) + dl);
+            z_b[i * nb + i] = z_int
+                + Complex64::new(0.0, dx_cm_ii)
+                + j * omega * (Complex64::new(model.l_free[i * nb + i], 0.0) + dl);
         }
 
         for k in (i + 1)..nb {
@@ -693,7 +718,9 @@ fn solve_forward_state(
                     model.bottom_is_pec,
                     model.z_bot_m,
                 );
-                j * omega * (Complex64::new(model.l_free[i * nb + k], 0.0) + dl)
+                let dx_cm_ik = bundle_common_mode_reactance(bi, bk, f_eff);
+                Complex64::new(0.0, dx_cm_ik)
+                    + j * omega * (Complex64::new(model.l_free[i * nb + k], 0.0) + dl)
             };
             z_b[i * nb + k] = z_ik;
             z_b[k * nb + i] = z_ik;
@@ -802,6 +829,25 @@ fn solve_forward_state(
         q_node.push(qv);
     }
 
+    let (panels, q_panel) = if let Some(lift) = lift_state {
+        let mut qp_all = Vec::with_capacity(np);
+        for qv in &q_node {
+            let mut qp = vec![Complex64::new(0.0, 0.0); lift.n_panels];
+            for f in 0..lift.n_panels {
+                let mut acc = Complex64::new(0.0, 0.0);
+                let row_off = f * lift.n_nodes;
+                for n_idx in 0..lift.n_nodes {
+                    acc += lift.lift_mat[row_off + n_idx] * qv[n_idx];
+                }
+                qp[f] = acc;
+            }
+            qp_all.push(qp);
+        }
+        (Some(lift.panels), Some(qp_all))
+    } else {
+        (None, None)
+    };
+
     let s_mat = z_to_s(&z_port, &z0)?;
     Ok(ForwardFreqState {
         freq_hz: f_eff,
@@ -812,6 +858,8 @@ fn solve_forward_state(
         s_mat,
         i_b: solutions,
         q_node,
+        panels,
+        q_panel,
         used_metal,
     })
 }
@@ -850,12 +898,69 @@ fn eval_dz_port_dp(
                 cond.roughness,
                 SheetExcitation::Symmetric,
             );
+            let h_r = 1.0e-5_f64;
+            let bump_r = |r: RoughnessModel, d: f64| -> RoughnessModel {
+                match r {
+                    RoughnessModel::HuraySnowball {
+                        snowball_radius_um,
+                        surface_ratio,
+                    } => RoughnessModel::HuraySnowball {
+                        snowball_radius_um: (snowball_radius_um + d).max(1.0e-6),
+                        surface_ratio,
+                    },
+                    RoughnessModel::HammerstadJensen { rq_um } => {
+                        RoughnessModel::HammerstadJensen {
+                            rq_um: (rq_um + d).max(0.0),
+                        }
+                    }
+                    RoughnessModel::Groisse { rq_um } => RoughnessModel::Groisse {
+                        rq_um: (rq_um + d).max(0.0),
+                    },
+                    RoughnessModel::Smooth => RoughnessModel::Smooth,
+                }
+            };
             for b in 0..nb {
                 let br = &model.branches[b];
                 if br.is_port_tie || br.layer_idx != Some(li) {
                     continue;
                 }
-                let dz_bb = dzs * (br.length / br.width.max(1.0e-12));
+                let dz_bb = if br.exposed_perim_m.is_some() {
+                    let mut bp = br.clone();
+                    bp.roughness = bump_r(bp.roughness, h_r);
+                    let mut bm = br.clone();
+                    bm.roughness = bump_r(bm.roughness, -h_r);
+                    let d_int = (branch_internal_impedance(&bp, st.freq_hz)
+                        - branch_internal_impedance(&bm, st.freq_hz))
+                        * (0.5 / h_r);
+                    if !full_wave {
+                        for k in b..nb {
+                            let bk = &model.branches[k];
+                            if bk.exposed_perim_m.is_some()
+                                && bk.n_start == br.n_start
+                                && bk.n_end == br.n_end
+                            {
+                                let mut bkp = bk.clone();
+                                bkp.roughness = bump_r(bkp.roughness, h_r);
+                                let mut bkm = bk.clone();
+                                bkm.roughness = bump_r(bkm.roughness, -h_r);
+                                let dcm = (bundle_common_mode_reactance(&bp, &bkp, st.freq_hz)
+                                    - bundle_common_mode_reactance(&bm, &bkm, st.freq_hz))
+                                    * (0.5 / h_r);
+                                if dcm.abs() > 0.0 {
+                                    let val = Complex64::new(0.0, dcm);
+                                    if k == b {
+                                        accumulate_diag_zb(&mut dz_port, &st.i_b, b, val);
+                                    } else {
+                                        accumulate_sym_zb(&mut dz_port, &st.i_b, b, k, val);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    d_int
+                } else {
+                    dzs * (br.length / br.width.max(1.0e-12))
+                };
                 accumulate_diag_zb(&mut dz_port, &st.i_b, b, dz_bb);
             }
             Ok(dz_port)
@@ -878,6 +983,31 @@ fn eval_dz_port_dp(
                     - branch_internal_impedance(&bm, st.freq_hz))
                     * inv_2h;
                 accumulate_diag_zb(&mut dz_port, &st.i_b, b, dz_bb);
+                if !full_wave && br.exposed_perim_m.is_some() {
+                    for k in b..nb {
+                        let bk = &model.branches[k];
+                        if bk.exposed_perim_m.is_some()
+                            && bk.n_start == br.n_start
+                            && bk.n_end == br.n_end
+                        {
+                            let mut bkp = bk.clone();
+                            bkp.sigma += h;
+                            let mut bkm = bk.clone();
+                            bkm.sigma = (bkm.sigma - h).max(1.0);
+                            let dcm = (bundle_common_mode_reactance(&bp, &bkp, st.freq_hz)
+                                - bundle_common_mode_reactance(&bm, &bkm, st.freq_hz))
+                                * inv_2h;
+                            if dcm.abs() > 0.0 {
+                                let val = Complex64::new(0.0, dcm);
+                                if k == b {
+                                    accumulate_diag_zb(&mut dz_port, &st.i_b, b, val);
+                                } else {
+                                    accumulate_sym_zb(&mut dz_port, &st.i_b, b, k, val);
+                                }
+                            }
+                        }
+                    }
+                }
             }
             Ok(dz_port)
         }
@@ -984,67 +1114,126 @@ fn eval_dz_port_dp(
                 &dtbls[&key]
             };
 
-            // Precompute self dP_ii/dp (small distinct cache of panel shapes)
-            let mut self_dp_cache: BTreeMap<(u64, u64, u64, u64), Complex64> = BTreeMap::new();
-            for i in 0..nn {
-                let ni = &model.nodes[i];
-                let key = (
-                    ni.pos[2].to_bits(),
-                    ni.du.to_bits(),
-                    ni.dv.to_bits(),
-                    ni.wire_radius.to_bits(),
-                );
-                let dpii = *self_dp_cache.entry(key).or_insert_with(|| {
-                    let qz = ni.pos[2].to_bits();
-                    let tp = &tbls_p[&(qz, qz)];
-                    let tm = &tbls_m[&(qz, qz)];
-                    let (vp, vm) = if full_wave {
-                        (
-                            mpie_panel_self_potential(ni, tp, h_scale),
-                            mpie_panel_self_potential(ni, tm, h_scale),
-                        )
-                    } else {
-                        (
-                            panel_self_potential(ni, tp, h_scale),
-                            panel_self_potential(ni, tm, h_scale),
-                        )
-                    };
-                    (vp - vm) * inv_2h
-                });
-                accumulate_diag_p(&mut dz_port, &st.q_node, i, st.inv_jw * dpii);
-            }
-
-            // Bilinear contraction over off-diagonal (i < k) pairs in parallel via DiffGreenTable
-            // (zero complex exp() calls, exact analytical cancellation of static terms!).
-            let p_contrib: CMat = (0..nn)
-                .into_par_iter()
-                .map(|i| {
-                    let mut loc = CMat::zeros(np);
-                    let ni = &model.nodes[i];
-                    let aspect_i = (ni.du / ni.dv.max(1.0e-12)).max(ni.dv / ni.du.max(1.0e-12));
-                    for k in (i + 1)..nn {
-                        let nk = &model.nodes[k];
-                        let dt = get_dtbl(ni.pos[2], nk.pos[2]);
-                        let dpik = eval_diff_panel_mutual(
-                            ni, nk, aspect_i, dt, &tbls_p, &tbls_m, inv_2h, h_scale, full_wave,
+            if let (Some(panels), Some(q_panel)) = (&st.panels, &st.q_panel) {
+                // Exact lifted 3D surface-panel contraction: q_panel^T (dP_surf / dp) q_panel!
+                let ns = panels.len();
+                let lookup_p = |za: f64, zb: f64| -> &RadialGreenTable {
+                    let qa = za.to_bits();
+                    let qb = zb.to_bits();
+                    let key = if qa <= qb { (qa, qb) } else { (qb, qa) };
+                    &tbls_p[&key]
+                };
+                let lookup_m = |za: f64, zb: f64| -> &RadialGreenTable {
+                    let qa = za.to_bits();
+                    let qb = zb.to_bits();
+                    let key = if qa <= qb { (qa, qb) } else { (qb, qa) };
+                    &tbls_m[&key]
+                };
+                let p_contrib: CMat = (0..ns)
+                    .into_par_iter()
+                    .map(|i| {
+                        let mut loc = CMat::zeros(np);
+                        let pi = &panels[i];
+                        let vp_ii = surface_panel_self_potential(
+                            pi,
+                            lookup_p(pi.z_eval, pi.z_eval),
+                            h_scale,
                         );
-                        if dpik.norm() > 0.0 {
-                            accumulate_sym_p(&mut loc, &st.q_node, i, k, st.inv_jw * dpik);
+                        let vm_ii = surface_panel_self_potential(
+                            pi,
+                            lookup_m(pi.z_eval, pi.z_eval),
+                            h_scale,
+                        );
+                        let dpii = (vp_ii - vm_ii) * inv_2h;
+                        if dpii.norm() > 0.0 {
+                            accumulate_diag_p(&mut loc, q_panel, i, st.inv_jw * dpii);
                         }
-                    }
-                    loc
-                })
-                .reduce(
-                    || CMat::zeros(np),
-                    |mut a, b| {
-                        for idx in 0..a.data.len() {
-                            a.data[idx] += b.data[idx];
+                        for k in (i + 1)..ns {
+                            let pk = &panels[k];
+                            let vp_ik = surface_panel_mutual_potential(pi, pk, &lookup_p, h_scale);
+                            let vm_ik = surface_panel_mutual_potential(pi, pk, &lookup_m, h_scale);
+                            let dpik = (vp_ik - vm_ik) * inv_2h;
+                            if dpik.norm() > 0.0 {
+                                accumulate_sym_p(&mut loc, q_panel, i, k, st.inv_jw * dpik);
+                            }
                         }
-                        a
-                    },
-                );
-            for idx in 0..dz_port.data.len() {
-                dz_port.data[idx] += p_contrib.data[idx];
+                        loc
+                    })
+                    .reduce(
+                        || CMat::zeros(np),
+                        |mut a, b| {
+                            for idx in 0..a.data.len() {
+                                a.data[idx] += b.data[idx];
+                            }
+                            a
+                        },
+                    );
+                for idx in 0..dz_port.data.len() {
+                    dz_port.data[idx] += p_contrib.data[idx];
+                }
+            } else {
+                // Precompute self dP_ii/dp (small distinct cache of panel shapes)
+                let mut self_dp_cache: BTreeMap<(u64, u64, u64, u64), Complex64> = BTreeMap::new();
+                for i in 0..nn {
+                    let ni = &model.nodes[i];
+                    let key = (
+                        ni.pos[2].to_bits(),
+                        ni.du.to_bits(),
+                        ni.dv.to_bits(),
+                        ni.wire_radius.to_bits(),
+                    );
+                    let dpii = *self_dp_cache.entry(key).or_insert_with(|| {
+                        let qz = ni.pos[2].to_bits();
+                        let tp = &tbls_p[&(qz, qz)];
+                        let tm = &tbls_m[&(qz, qz)];
+                        let (vp, vm) = if full_wave {
+                            (
+                                mpie_panel_self_potential(ni, tp, h_scale),
+                                mpie_panel_self_potential(ni, tm, h_scale),
+                            )
+                        } else {
+                            (
+                                panel_self_potential(ni, tp, h_scale),
+                                panel_self_potential(ni, tm, h_scale),
+                            )
+                        };
+                        (vp - vm) * inv_2h
+                    });
+                    accumulate_diag_p(&mut dz_port, &st.q_node, i, st.inv_jw * dpii);
+                }
+
+                // Bilinear contraction over off-diagonal (i < k) pairs in parallel via DiffGreenTable
+                // (zero complex exp() calls, exact analytical cancellation of static terms!).
+                let p_contrib: CMat = (0..nn)
+                    .into_par_iter()
+                    .map(|i| {
+                        let mut loc = CMat::zeros(np);
+                        let ni = &model.nodes[i];
+                        let aspect_i = (ni.du / ni.dv.max(1.0e-12)).max(ni.dv / ni.du.max(1.0e-12));
+                        for k in (i + 1)..nn {
+                            let nk = &model.nodes[k];
+                            let dt = get_dtbl(ni.pos[2], nk.pos[2]);
+                            let dpik = eval_diff_panel_mutual(
+                                ni, nk, aspect_i, dt, &tbls_p, &tbls_m, inv_2h, h_scale, full_wave,
+                            );
+                            if dpik.norm() > 0.0 {
+                                accumulate_sym_p(&mut loc, &st.q_node, i, k, st.inv_jw * dpik);
+                            }
+                        }
+                        loc
+                    })
+                    .reduce(
+                        || CMat::zeros(np),
+                        |mut a, b| {
+                            for idx in 0..a.data.len() {
+                                a.data[idx] += b.data[idx];
+                            }
+                            a
+                        },
+                    );
+                for idx in 0..dz_port.data.len() {
+                    dz_port.data[idx] += p_contrib.data[idx];
+                }
             }
 
             // Bilinear contraction: I_q^T * (dZ_b/dp) * I_p in parallel.
@@ -1060,11 +1249,32 @@ fn eval_dz_port_dp(
                     if bi.is_port_tie {
                         return loc;
                     }
-                    let dt_ii = get_dtbl(bi.mid[2], bi.mid[2]);
-                    let (dga_xx, dga_zz, _) = dt_ii.eval(dt_ii.rho_min);
-                    let dot_hi = bi.dir[0] * bi.dir[0] + bi.dir[1] * bi.dir[1];
-                    let dot_zi = bi.dir[2] * bi.dir[2];
-                    let dl_ii = (dot_hi * dga_xx + dot_zi * dga_zz) * (bi.length * bi.length);
+                    let qz = bi.mid[2].to_bits();
+                    let tp_ii = &tbls_p[&(qz, qz)];
+                    let tm_ii = &tbls_m[&(qz, qz)];
+                    let dl_ii = if full_wave {
+                        let lp = mpie_branch_self_inductance(
+                            bi,
+                            model.l_free[i * nb + i],
+                            tp_ii,
+                            model.bottom_is_pec,
+                            model.z_bot_m,
+                        );
+                        let lm = mpie_branch_self_inductance(
+                            bi,
+                            model.l_free[i * nb + i],
+                            tm_ii,
+                            model.bottom_is_pec,
+                            model.z_bot_m,
+                        );
+                        (lp - lm) * inv_2h
+                    } else {
+                        let dt_ii = get_dtbl(bi.mid[2], bi.mid[2]);
+                        let (dga_xx, dga_zz, _) = dt_ii.eval(dt_ii.rho_min);
+                        let dot_hi = bi.dir[0] * bi.dir[0] + bi.dir[1] * bi.dir[1];
+                        let dot_zi = bi.dir[2] * bi.dir[2];
+                        (dot_hi * dga_xx + dot_zi * dga_zz) * (bi.length * bi.length)
+                    };
                     if dl_ii.norm() > 0.0 {
                         accumulate_diag_zb(&mut loc, &st.i_b, i, jw * dl_ii);
                     }
@@ -1086,30 +1296,43 @@ fn eval_dz_port_dp(
                         let r_center = rho.hypot(dz);
                         let max_l = bi.length.max(bk.length);
                         let sum_w = bi.width + bk.width;
-                        let dl_ik =
-                            if full_wave && r_center >= 2.15 * max_l && r_center >= 2.15 * sum_w {
-                                let mut acc = Complex64::new(0.0, 0.0);
-                                for &ta in &GL2_T {
-                                    let pa = [
-                                        bi.p_start[0] + ta * bi.length * bi.dir[0],
-                                        bi.p_start[1] + ta * bi.length * bi.dir[1],
+                        let w_far = if full_wave {
+                            mpie_far_blend_weight(r_center, max_l, sum_w)
+                        } else {
+                            0.0
+                        };
+                        let dl_far = if w_far > 0.0 {
+                            let mut acc = Complex64::new(0.0, 0.0);
+                            for &ta in &GL2_T {
+                                let pa = [
+                                    bi.p_start[0] + ta * bi.length * bi.dir[0],
+                                    bi.p_start[1] + ta * bi.length * bi.dir[1],
+                                ];
+                                for &tb in &GL2_T {
+                                    let pb = [
+                                        bk.p_start[0] + tb * bk.length * bk.dir[0],
+                                        bk.p_start[1] + tb * bk.length * bk.dir[1],
                                     ];
-                                    for &tb in &GL2_T {
-                                        let pb = [
-                                            bk.p_start[0] + tb * bk.length * bk.dir[0],
-                                            bk.p_start[1] + tb * bk.length * bk.dir[1],
-                                        ];
-                                        let r_ab =
-                                            (pa[0] - pb[0]).hypot(pa[1] - pb[1]).max(dt.rho_min);
-                                        let (dgx, dgz, _) = dt.eval(r_ab);
-                                        acc += dot_h * dgx + dot_z * dgz;
-                                    }
+                                    let r_ab = (pa[0] - pb[0]).hypot(pa[1] - pb[1]).max(dt.rho_min);
+                                    let (dgx, dgz, _) = dt.eval(r_ab);
+                                    acc += dot_h * dgx + dot_z * dgz;
                                 }
-                                0.25 * acc * (bi.length * bk.length)
+                            }
+                            0.25 * acc * (bi.length * bk.length)
+                        } else {
+                            Complex64::new(0.0, 0.0)
+                        };
+                        let dl_ik = if w_far >= 1.0 {
+                            dl_far
+                        } else {
+                            let (dgx, dgz, _) = dt.eval(rho.max(dt.rho_min));
+                            let dl_near = (dot_h * dgx + dot_z * dgz) * (bi.length * bk.length);
+                            if w_far <= 0.0 {
+                                dl_near
                             } else {
-                                let (dgx, dgz, _) = dt.eval(rho.max(dt.rho_min));
-                                (dot_h * dgx + dot_z * dgz) * (bi.length * bk.length)
-                            };
+                                dl_near * (1.0 - w_far) + dl_far * w_far
+                            }
+                        };
                         if dl_ik.norm() > 0.0 {
                             accumulate_sym_zb(&mut loc, &st.i_b, i, k, jw * dl_ik);
                         }
@@ -1195,50 +1418,94 @@ fn eval_dz_port_dp(
                     .expect("z-level table must exist")
             };
 
-            // Sparse contraction over active nodes (touches ONLY pairs where i or k is active!).
-            for &i in &gp.active_nodes {
-                let nip = &gp.nodes_plus[i];
-                let nim = &gp.nodes_minus[i];
-                let tp = lookup_tbl(nip.pos[2], nip.pos[2]);
-                let tm = lookup_tbl(nim.pos[2], nim.pos[2]);
-                let (vp, vm) = if full_wave {
-                    (
-                        mpie_panel_self_potential(nip, tp, h_scale),
-                        mpie_panel_self_potential(nim, tm, h_scale),
-                    )
-                } else {
-                    (
-                        panel_self_potential(nip, tp, h_scale),
-                        panel_self_potential(nim, tm, h_scale),
-                    )
-                };
-                let dpii = (vp - vm) * inv_2h;
-                if dpii.norm() > 0.0 {
-                    accumulate_diag_p(&mut dz_port, &st.q_node, i, st.inv_jw * dpii);
-                }
-
-                for k in 0..nn {
-                    if k == i || (gp.active_node_mask[k] && k < i) {
-                        continue; // symmetric pair visited once!
+            // Sparse contraction over active nodes (or lifted 3D surface panels when thick-3D is active!).
+            if let Some(q_panel) = &st.q_panel {
+                let panels_p = build_surface_panels(&gp.nodes_plus);
+                let panels_m = build_surface_panels(&gp.nodes_minus);
+                let ns = panels_p.len();
+                let active_panel_mask: Vec<bool> = panels_p
+                    .iter()
+                    .map(|p| gp.active_node_mask[p.node_idx])
+                    .collect();
+                for i in 0..ns {
+                    if !active_panel_mask[i] {
+                        continue;
                     }
-                    let nkp = &gp.nodes_plus[k];
-                    let nkm = &gp.nodes_minus[k];
-                    let tp = lookup_tbl(nip.pos[2], nkp.pos[2]);
-                    let tm = lookup_tbl(nim.pos[2], nkm.pos[2]);
+                    let pip = &panels_p[i];
+                    let pim = &panels_m[i];
+                    let vp_ii = surface_panel_self_potential(
+                        pip,
+                        lookup_tbl(pip.z_eval, pip.z_eval),
+                        h_scale,
+                    );
+                    let vm_ii = surface_panel_self_potential(
+                        pim,
+                        lookup_tbl(pim.z_eval, pim.z_eval),
+                        h_scale,
+                    );
+                    let dpii = (vp_ii - vm_ii) * inv_2h;
+                    if dpii.norm() > 0.0 {
+                        accumulate_diag_p(&mut dz_port, q_panel, i, st.inv_jw * dpii);
+                    }
+                    for k in 0..ns {
+                        if k == i || (active_panel_mask[k] && k < i) {
+                            continue;
+                        }
+                        let pkp = &panels_p[k];
+                        let pkm = &panels_m[k];
+                        let vp_ik = surface_panel_mutual_potential(pip, pkp, &lookup_tbl, h_scale);
+                        let vm_ik = surface_panel_mutual_potential(pim, pkm, &lookup_tbl, h_scale);
+                        let dpik = (vp_ik - vm_ik) * inv_2h;
+                        if dpik.norm() > 0.0 {
+                            accumulate_sym_p(&mut dz_port, q_panel, i, k, st.inv_jw * dpik);
+                        }
+                    }
+                }
+            } else {
+                for &i in &gp.active_nodes {
+                    let nip = &gp.nodes_plus[i];
+                    let nim = &gp.nodes_minus[i];
+                    let tp = lookup_tbl(nip.pos[2], nip.pos[2]);
+                    let tm = lookup_tbl(nim.pos[2], nim.pos[2]);
                     let (vp, vm) = if full_wave {
                         (
-                            mpie_panel_mutual_potential(nip, nkp, tp, h_scale),
-                            mpie_panel_mutual_potential(nim, nkm, tm, h_scale),
+                            mpie_panel_self_potential(nip, tp, h_scale),
+                            mpie_panel_self_potential(nim, tm, h_scale),
                         )
                     } else {
                         (
-                            panel_mutual_potential(nip, nkp, tp, h_scale),
-                            panel_mutual_potential(nim, nkm, tm, h_scale),
+                            panel_self_potential(nip, tp, h_scale),
+                            panel_self_potential(nim, tm, h_scale),
                         )
                     };
-                    let dpik = (vp - vm) * inv_2h;
-                    if dpik.norm() > 0.0 {
-                        accumulate_sym_p(&mut dz_port, &st.q_node, i, k, st.inv_jw * dpik);
+                    let dpii = (vp - vm) * inv_2h;
+                    if dpii.norm() > 0.0 {
+                        accumulate_diag_p(&mut dz_port, &st.q_node, i, st.inv_jw * dpii);
+                    }
+
+                    for k in 0..nn {
+                        if k == i || (gp.active_node_mask[k] && k < i) {
+                            continue; // symmetric pair visited once!
+                        }
+                        let nkp = &gp.nodes_plus[k];
+                        let nkm = &gp.nodes_minus[k];
+                        let tp = lookup_tbl(nip.pos[2], nkp.pos[2]);
+                        let tm = lookup_tbl(nim.pos[2], nkm.pos[2]);
+                        let (vp, vm) = if full_wave {
+                            (
+                                mpie_panel_mutual_potential(nip, nkp, tp, h_scale),
+                                mpie_panel_mutual_potential(nim, nkm, tm, h_scale),
+                            )
+                        } else {
+                            (
+                                panel_mutual_potential(nip, nkp, tp, h_scale),
+                                panel_mutual_potential(nim, nkm, tm, h_scale),
+                            )
+                        };
+                        let dpik = (vp - vm) * inv_2h;
+                        if dpik.norm() > 0.0 {
+                            accumulate_sym_p(&mut dz_port, &st.q_node, i, k, st.inv_jw * dpik);
+                        }
                     }
                 }
             }
@@ -1293,7 +1560,19 @@ fn eval_dz_port_dp(
                             ),
                     )
                 };
-                let dz_ii = ((zp_int + jw * lp_tot) - (zm_int + jw * lm_tot)) * inv_2h;
+                let dx_cm_p = if !full_wave {
+                    bundle_common_mode_reactance(bip, bip, st.freq_hz)
+                } else {
+                    0.0
+                };
+                let dx_cm_m = if !full_wave {
+                    bundle_common_mode_reactance(bim, bim, st.freq_hz)
+                } else {
+                    0.0
+                };
+                let dz_ii = ((zp_int + Complex64::new(0.0, dx_cm_p) + jw * lp_tot)
+                    - (zm_int + Complex64::new(0.0, dx_cm_m) + jw * lm_tot))
+                    * inv_2h;
                 if dz_ii.norm() > 0.0 {
                     accumulate_diag_zb(&mut dz_port, &st.i_b, i, dz_ii);
                 }
@@ -1361,7 +1640,18 @@ fn eval_dz_port_dp(
                                 ),
                         )
                     };
-                    let dz_ik = jw * (mp_tot - mm_tot) * inv_2h;
+                    let dx_cm_p = if !full_wave {
+                        bundle_common_mode_reactance(bip, bkp, st.freq_hz)
+                    } else {
+                        0.0
+                    };
+                    let dx_cm_m = if !full_wave {
+                        bundle_common_mode_reactance(bim, bkm, st.freq_hz)
+                    } else {
+                        0.0
+                    };
+                    let dz_ik =
+                        (Complex64::new(0.0, dx_cm_p - dx_cm_m) + jw * (mp_tot - mm_tot)) * inv_2h;
                     if dz_ik.norm() > 0.0 {
                         accumulate_sym_zb(&mut dz_port, &st.i_b, i, k, dz_ik);
                     }
@@ -1466,154 +1756,45 @@ fn accumulate_sym_p(
     }
 }
 
-/// Pre-differentiated 1D radial Green's table `(G(+h) - G(-h)) / (2h)` factoring out the exact
-/// smooth propagation phase `e^{-j k_avg r_dir}` so cubic Lagrange interpolation of the envelope
-/// matches exact `(tp.eval - tm.eval) / (2h)` to `< 1e-9` at all frequencies!
+/// Pre-differentiated 1D radial Green's table `(G(+h) - G(-h)) / (2h)` matching
+/// `RadialGreenTable::eval` identically across both quasi-static and full-wave regimes!
 struct DiffGreenTable {
-    dz_m: f64,
     rho_min: f64,
-    log_rho_min: f64,
-    log_rho_max: f64,
-    n_samples: usize,
-    k_avg: Complex64,
-    dk: Complex64,
     has_direct_gq: bool,
     d_direct_gq_norm: f64,
-    d_env_ga_xx: Vec<Complex64>,
-    d_env_ga_zz: Vec<Complex64>,
-    d_env_gq: Vec<Complex64>,
-    avg_env_ga_xx: Vec<Complex64>,
-    avg_env_ga_zz: Vec<Complex64>,
-    avg_env_gq: Vec<Complex64>,
+    inv_2h: f64,
+    tp: RadialGreenTable,
+    tm: RadialGreenTable,
 }
 
 impl DiffGreenTable {
     fn from_pair(tp: &RadialGreenTable, tm: &RadialGreenTable, inv_2h: f64) -> Self {
-        let n = tp.n_samples;
-        let k_avg = 0.5 * (tp.k_src + tm.k_src);
-        let dk = (tp.k_src - tm.k_src) * inv_2h;
-        let mut d_env_ga_xx = Vec::with_capacity(n);
-        let mut d_env_ga_zz = Vec::with_capacity(n);
-        let mut d_env_gq = Vec::with_capacity(n);
-        let mut avg_env_ga_xx = Vec::with_capacity(n);
-        let mut avg_env_ga_zz = Vec::with_capacity(n);
-        let mut avg_env_gq = Vec::with_capacity(n);
-        for i in 0..n {
-            d_env_ga_xx.push((tp.env_ga_xx[i] - tm.env_ga_xx[i]) * inv_2h);
-            d_env_ga_zz.push((tp.env_ga_zz[i] - tm.env_ga_zz[i]) * inv_2h);
-            d_env_gq.push((tp.env_gq[i] - tm.env_gq[i]) * inv_2h);
-            avg_env_ga_xx.push(0.5 * (tp.env_ga_xx[i] + tm.env_ga_xx[i]));
-            avg_env_ga_zz.push(0.5 * (tp.env_ga_zz[i] + tm.env_ga_zz[i]));
-            avg_env_gq.push(0.5 * (tp.env_gq[i] + tm.env_gq[i]));
-        }
         Self {
-            dz_m: tp.dz_m,
             rho_min: tp.log_rho_min.exp(),
-            log_rho_min: tp.log_rho_min,
-            log_rho_max: tp.log_rho_max,
-            n_samples: n,
-            k_avg,
-            dk,
             has_direct_gq: tp.direct_gq.re > 0.0 && tm.direct_gq.re > 0.0,
             d_direct_gq_norm: (tp.direct_gq - tm.direct_gq).norm() * inv_2h,
-            d_env_ga_xx,
-            d_env_ga_zz,
-            d_env_gq,
-            avg_env_ga_xx,
-            avg_env_ga_zz,
-            avg_env_gq,
-        }
-    }
-
-    #[inline]
-    fn interp_pair(
-        arr_d: &[Complex64],
-        arr_a: &[Complex64],
-        lr: f64,
-        log_min: f64,
-        log_max: f64,
-        n: usize,
-    ) -> (Complex64, Complex64) {
-        if lr <= log_min {
-            (arr_d[0], arr_a[0])
-        } else if lr >= log_max {
-            (arr_d[n - 1], arr_a[n - 1])
-        } else {
-            let u = (lr - log_min) / (log_max - log_min) * ((n - 1) as f64);
-            let i1 = (u.floor() as usize).min(n - 2);
-            let t = u - (i1 as f64);
-            if n >= 4 && i1 >= 1 && i1 + 2 < n {
-                let w0 = -t * (t - 1.0) * (t - 2.0) / 6.0;
-                let w1 = (t + 1.0) * (t - 1.0) * (t - 2.0) / 2.0;
-                let w2 = -(t + 1.0) * t * (t - 2.0) / 2.0;
-                let w3 = (t + 1.0) * t * (t - 1.0) / 6.0;
-                (
-                    arr_d[i1 - 1] * w0 + arr_d[i1] * w1 + arr_d[i1 + 1] * w2 + arr_d[i1 + 2] * w3,
-                    arr_a[i1 - 1] * w0 + arr_a[i1] * w1 + arr_a[i1 + 1] * w2 + arr_a[i1 + 2] * w3,
-                )
-            } else {
-                (
-                    arr_d[i1] * (1.0 - t) + arr_d[i1 + 1] * t,
-                    arr_a[i1] * (1.0 - t) + arr_a[i1 + 1] * t,
-                )
-            }
+            inv_2h,
+            tp: tp.clone(),
+            tm: tm.clone(),
         }
     }
 
     #[inline]
     fn eval(&self, rho_m: f64) -> (Complex64, Complex64, Complex64) {
-        let j = Complex64::new(0.0, 1.0);
-        let r_dir = rho_m.hypot(self.dz_m).max(1.0e-12);
-        let kernel = (-j * self.k_avg * r_dir).exp() / (4.0 * std::f64::consts::PI * r_dir);
-        let phase_deriv = -j * self.dk * r_dir;
-        let lr = rho_m.max(self.rho_min).ln();
-        let (dax, aax) = Self::interp_pair(
-            &self.d_env_ga_xx,
-            &self.avg_env_ga_xx,
-            lr,
-            self.log_rho_min,
-            self.log_rho_max,
-            self.n_samples,
-        );
-        let (daz, aaz) = Self::interp_pair(
-            &self.d_env_ga_zz,
-            &self.avg_env_ga_zz,
-            lr,
-            self.log_rho_min,
-            self.log_rho_max,
-            self.n_samples,
-        );
-        let (dq, aq) = Self::interp_pair(
-            &self.d_env_gq,
-            &self.avg_env_gq,
-            lr,
-            self.log_rho_min,
-            self.log_rho_max,
-            self.n_samples,
-        );
+        let (ax_p, az_p, q_p) = self.tp.eval(rho_m);
+        let (ax_m, az_m, q_m) = self.tm.eval(rho_m);
         (
-            (dax + phase_deriv * aax) * kernel,
-            (daz + phase_deriv * aaz) * kernel,
-            (dq + phase_deriv * aq) * kernel,
+            (ax_p - ax_m) * self.inv_2h,
+            (az_p - az_m) * self.inv_2h,
+            (q_p - q_m) * self.inv_2h,
         )
     }
 
     #[inline]
     fn eval_gq(&self, rho_m: f64) -> Complex64 {
-        let j = Complex64::new(0.0, 1.0);
-        let r_dir = rho_m.hypot(self.dz_m).max(1.0e-12);
-        let kernel = (-j * self.k_avg * r_dir).exp() / (4.0 * std::f64::consts::PI * r_dir);
-        let phase_deriv = -j * self.dk * r_dir;
-        let lr = rho_m.max(self.rho_min).ln();
-        let (dq, aq) = Self::interp_pair(
-            &self.d_env_gq,
-            &self.avg_env_gq,
-            lr,
-            self.log_rho_min,
-            self.log_rho_max,
-            self.n_samples,
-        );
-        (dq + phase_deriv * aq) * kernel
+        let (_, _, q_p) = self.tp.eval(rho_m);
+        let (_, _, q_m) = self.tm.eval(rho_m);
+        (q_p - q_m) * self.inv_2h
     }
 }
 
@@ -1776,7 +1957,7 @@ fn perturb_stackup_for_param(
     match kind {
         AdjointParamKind::StackupEpsR { dielectric } => {
             let idx = find_dielectric_idx(stackup, dielectric)?;
-            let h = 1.0e-4_f64;
+            let h = 1.0e-5_f64;
             let bump = |m: &mut DielectricModel, d: f64| match m {
                 DielectricModel::Constant { eps_r, .. } => *eps_r = (*eps_r + d).max(1.0),
                 DielectricModel::DjordjevicSarkar { eps_r_ref, .. } => {
@@ -1881,7 +2062,7 @@ fn geom_step_size(scene: &Scene, _model: &PeecModel, kind: &AdjointParamKind) ->
     });
     match kind {
         AdjointParamKind::RadialScale { .. } => 1.0e-6,
-        AdjointParamKind::BondwireLoopHeight { .. } => 1.0e-7,
+        AdjointParamKind::BondwireLoopHeight { .. } => 5.0e-7,
         _ => (span_m * 1.0e-6).clamp(1.0e-10, 1.0e-7),
     }
 }
@@ -2080,7 +2261,21 @@ fn apply_geom_delta(
                     }
                 };
                 if is_long {
+                    let old_w = br.width;
                     br.width *= scale;
+                    if let Some(ref mut perim) = br.exposed_perim_m {
+                        *perim += br.width - old_w;
+                    }
+                    // Scale transverse component of volumetric filament offsets symmetrically with trace width!
+                    let u_node = &model.nodes[br.n_start];
+                    let vx = u_node.v_hat[0];
+                    let vy = u_node.v_hat[1];
+                    for off in [&mut br.offset_start, &mut br.offset_end] {
+                        let ov = off[0] * vx + off[1] * vy;
+                        let delta_v = ov * (scale - 1.0);
+                        off[0] += delta_v * vx;
+                        off[1] += delta_v * vy;
+                    }
                 }
                 active_b[b_idx] = true;
             }
@@ -2245,8 +2440,24 @@ fn refresh_perturbed_branches(
             if matches!(br.kind, crate::peec::BranchKind::CylindricalVia { .. }) {
                 continue;
             }
-            let p0 = nodes[br.n_start].pos;
-            let p1 = nodes[ve].pos;
+            let n0 = nodes[br.n_start].pos;
+            let n1 = nodes[ve].pos;
+            let (p0, p1) = if matches!(br.kind, crate::peec::BranchKind::PlanarBar) {
+                (
+                    [
+                        n0[0] + br.offset_start[0],
+                        n0[1] + br.offset_start[1],
+                        br.p_start[2],
+                    ],
+                    [
+                        n1[0] + br.offset_end[0],
+                        n1[1] + br.offset_end[1],
+                        br.p_end[2],
+                    ],
+                )
+            } else {
+                (n0, n1)
+            };
             let dx = p1[0] - p0[0];
             let dy = p1[1] - p0[1];
             let dz = p1[2] - p0[2];
@@ -2369,10 +2580,12 @@ fn build_fd_perturbed_pair(
             let mut mod_p = model.clone();
             mod_p.nodes = np_nodes;
             mod_p.branches = np_branches;
+            mod_p.panel_cache = None;
             recompute_l_free(&mut mod_p);
             let mut mod_m = model.clone();
             mod_m.nodes = nm_nodes;
             mod_m.branches = nm_branches;
+            mod_m.panel_cache = None;
             recompute_l_free(&mut mod_m);
             Ok((scene.clone(), scene.clone(), mod_p, mod_m, h))
         }

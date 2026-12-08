@@ -15,7 +15,7 @@
 //! distributed transmission lines, GCPW + stitching vias, 4-layer via transitions, mmWave IC
 //! passives, and 3D bondwires.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::f64::consts::PI;
 
 use num_complex::Complex64;
@@ -30,9 +30,9 @@ use crate::dense_linalg::solve_complex_dense;
 use crate::error::Result;
 use crate::layered_green::{RadialGreenTable, StratifiedMedium};
 use crate::peec::{
-    PeecBranch, PeecModel, PeecNode, branch_internal_impedance, branch_mutual_inductance_free,
-    build_peec_model, compute_vertical_port_inductance, panel_mutual_potential,
-    panel_self_potential,
+    PeecBranch, PeecModel, PeecNode, assemble_condensed_p_matrix, branch_internal_impedance,
+    branch_mutual_inductance_free, build_peec_model, collect_model_z_levels,
+    compute_vertical_port_inductance, panel_mutual_potential, panel_self_potential,
 };
 use crate::pfft::solve_pfft_gmres;
 
@@ -128,32 +128,46 @@ pub fn solve_mpie_single_freq(
         &tables[&key]
     };
 
-    // 2. Assemble full-wave retarded potential coefficient matrix P_ret(omega) in C^{N_n x N_n}.
+    // 2. Assemble full-wave retarded potential coefficient matrix P_ret(omega) in C^{N_n x N_n}
+    //    (with exact 3D thick-metal bottom+top+sidewall equipotential Schur condensation when active).
     let h_scale = (rho_min * 20.0).max(1.0e-8);
-    let mut self_p_cache: BTreeMap<(i64, i64, i64, i64), Complex64> = BTreeMap::new();
-    let mut p_mat = vec![Complex64::new(0.0, 0.0); nn * nn];
-    for i in 0..nn {
-        let ni = &model.nodes[i];
-        let key = (
-            quantize_z(ni.pos[2]),
-            (ni.du / NM_TO_M).round() as i64,
-            (ni.dv / NM_TO_M).round() as i64,
-            (ni.wire_radius / NM_TO_M).round() as i64,
-        );
-        let pii = *self_p_cache.entry(key).or_insert_with(|| {
-            let tbl_ii = lookup_table(ni.pos[2], ni.pos[2]);
-            mpie_panel_self_potential(ni, tbl_ii, h_scale)
-        });
-        p_mat[i * nn + i] = pii;
+    let has_thick_3d = model.nodes.iter().any(|n| n.is_thick_3d);
+    let p_mat = if has_thick_3d {
+        let (p_eff, _) = assemble_condensed_p_matrix(
+            &model.nodes,
+            model.panel_cache.as_ref(),
+            |za, zb| lookup_table(za, zb),
+            h_scale,
+            false,
+        )?;
+        p_eff
+    } else {
+        let mut self_p_cache: BTreeMap<(i64, i64, i64, i64), Complex64> = BTreeMap::new();
+        let mut p_mat = vec![Complex64::new(0.0, 0.0); nn * nn];
+        for i in 0..nn {
+            let ni = &model.nodes[i];
+            let key = (
+                quantize_z(ni.pos[2]),
+                (ni.du / NM_TO_M).round() as i64,
+                (ni.dv / NM_TO_M).round() as i64,
+                (ni.wire_radius / NM_TO_M).round() as i64,
+            );
+            let pii = *self_p_cache.entry(key).or_insert_with(|| {
+                let tbl_ii = lookup_table(ni.pos[2], ni.pos[2]);
+                mpie_panel_self_potential(ni, tbl_ii, h_scale)
+            });
+            p_mat[i * nn + i] = pii;
 
-        for j_idx in (i + 1)..nn {
-            let nj = &model.nodes[j_idx];
-            let tbl_ij = lookup_table(ni.pos[2], nj.pos[2]);
-            let pij = mpie_panel_mutual_potential(ni, nj, tbl_ij, h_scale);
-            p_mat[i * nn + j_idx] = pij;
-            p_mat[j_idx * nn + i] = pij;
+            for j_idx in (i + 1)..nn {
+                let nj = &model.nodes[j_idx];
+                let tbl_ij = lookup_table(ni.pos[2], nj.pos[2]);
+                let pij = mpie_panel_mutual_potential(ni, nj, tbl_ij, h_scale);
+                p_mat[i * nn + j_idx] = pij;
+                p_mat[j_idx * nn + i] = pij;
+            }
         }
-    }
+        p_mat
+    };
 
     // 3. Assemble full-wave retarded magnetic vector potential + internal impedance matrix Z_b(omega).
     let mut z_b = vec![Complex64::new(0.0, 0.0); nb * nb];
@@ -463,15 +477,8 @@ pub(crate) fn compute_model_radial_bounds(model: &PeecModel) -> (Vec<i64>, f64, 
     let raw_rho_max = (max_rho * 1.25).max(rho_min * 100.0);
     let rho_max = 2.0_f64.powi(raw_rho_max.log2().ceil() as i32);
 
-    let quantize_z = |z: f64| -> i64 { (z / NM_TO_M).round() as i64 };
-    let mut z_set = BTreeSet::new();
-    for n in &model.nodes {
-        z_set.insert(quantize_z(n.pos[2]));
-    }
-    for b in &model.branches {
-        z_set.insert(quantize_z(b.mid[2]));
-    }
-    (z_set.into_iter().collect(), rho_min, rho_max)
+    let z_levels = collect_model_z_levels(model);
+    (z_levels, rho_min, rho_max)
 }
 
 // ============================================================================
@@ -500,29 +507,45 @@ pub(crate) fn mpie_branch_self_inductance(
     let mut dg_xx = ga_xx - g_static_free;
     let dg_zz = ga_zz - g_static_free;
 
-    // Close PEC image: extract PURELY REAL static image `-mu0 / (4*pi*2h)` and replace by exact
+    // Exact PEC image: extract PURELY REAL static image `-mu0 / (4*pi*2h)` and replace by exact
     // filament-to-image-filament Neumann integral `m_img_exact`, leaving `Im(ga_xx)` untouched!
+    // Unconditional over z_img_dist so shape derivatives wrt Z (e.g. bondwires) are C^inf smooth.
     if bottom_is_pec && b.mid[2] > z_bot_m && dot_h > 0.5 {
         let z_img_dist = 2.0 * (b.mid[2] - z_bot_m);
-        if z_img_dist < 2.5 * l {
-            let r_img = z_img_dist.max(1.0e-9);
-            let g_img_static = Complex64::new(-MU0 / (4.0 * PI * r_img), 0.0);
-            let mut b_img = b.clone();
-            b_img.p_start[2] = 2.0 * z_bot_m - b.p_start[2];
-            b_img.p_end[2] = 2.0 * z_bot_m - b.p_end[2];
-            b_img.mid[2] = 2.0 * z_bot_m - b.mid[2];
-            b_img.dir[2] = -b.dir[2];
-            let m_img_exact = -branch_mutual_inductance_free(b, &b_img);
-            let dg_rem = dg_xx - g_img_static;
-            return Complex64::new(l_free_self + m_img_exact, 0.0)
-                + (dot_h * dg_rem + dot_z * dg_zz) * (l * l);
-        }
+        let r_img = z_img_dist.max(1.0e-9);
+        let g_img_static = Complex64::new(-MU0 / (4.0 * PI * r_img), 0.0);
+        let mut b_img = b.clone();
+        b_img.p_start[2] = 2.0 * z_bot_m - b.p_start[2];
+        b_img.p_end[2] = 2.0 * z_bot_m - b.p_end[2];
+        b_img.mid[2] = 2.0 * z_bot_m - b.mid[2];
+        b_img.dir[2] = -b.dir[2];
+        let m_img_exact = -branch_mutual_inductance_free(b, &b_img);
+        let dg_rem = dg_xx - g_img_static;
+        return Complex64::new(l_free_self + m_img_exact, 0.0)
+            + (dot_h * dg_rem + dot_z * dg_zz) * (l * l);
     }
 
     if dg_xx.im > 0.0 {
         dg_xx.im = 0.0;
     }
     Complex64::new(l_free_self, 0.0) + (dot_h * dg_xx + dot_z * dg_zz) * (l * l)
+}
+
+/// Smooth $C^1$ Hermite blending weight `s in [0, 1]` between near-field singularity-extracted
+/// mutual inductance (`s = 0` for `ratio <= 2.0`) and far-field 2x2 Gauss-Legendre full-wave
+/// quadrature (`s = 1` for `ratio >= 2.6`), guaranteeing exact $C^1$ shape sensitivities!
+#[inline]
+pub(crate) fn mpie_far_blend_weight(r_center: f64, max_l: f64, sum_w: f64) -> f64 {
+    let denom = max_l.max(sum_w).max(1.0e-12);
+    let ratio = r_center / denom;
+    if ratio <= 2.0 {
+        0.0
+    } else if ratio >= 2.6 {
+        1.0
+    } else {
+        let t = (ratio - 2.0) / 0.6;
+        t * t * (3.0 - 2.0 * t)
+    }
 }
 
 /// Full-wave retarded mutual inductance between branches `a` and `b` (strictly symmetric!).
@@ -544,10 +567,9 @@ pub(crate) fn mpie_branch_mutual_inductance(
     let r_center = rho.hypot(dz);
     let max_l = a.length.max(b.length);
     let sum_w = a.width + b.width;
+    let w_far = mpie_far_blend_weight(r_center, max_l, sum_w);
 
-    // Far/medium field: exact 2x2 Gauss-Legendre quadrature of full-wave layered G_A!
-    // Threshold 2.15 avoids exact 2.0*du uniform-grid coincidences for smooth shape derivatives.
-    if r_center >= 2.15 * max_l && r_center >= 2.15 * sum_w {
+    let eval_far = || -> Complex64 {
         let mut acc = Complex64::new(0.0, 0.0);
         for &ta in &GL2_T {
             let pa = [
@@ -566,7 +588,11 @@ pub(crate) fn mpie_branch_mutual_inductance(
                 acc += dot_h * ga_xx + dot_z * ga_zz;
             }
         }
-        return 0.25 * acc * (a.length * b.length);
+        0.25 * acc * (a.length * b.length)
+    };
+
+    if w_far >= 1.0 {
+        return eval_far();
     }
 
     // Near field: static-only singularity extraction (preserves exact Michalski-Mosig Im(G_A)!).
@@ -577,9 +603,9 @@ pub(crate) fn mpie_branch_mutual_inductance(
     let dg_xx = ga_xx - g_static_free;
     let dg_zz = ga_zz - g_static_free;
 
-    if bottom_is_pec && a.mid[2] > z_bot_m && b.mid[2] > z_bot_m && dot_h.abs() > 1.0e-12 {
-        let z_img_dist = (a.mid[2] - z_bot_m) + (b.mid[2] - z_bot_m);
-        if z_img_dist < 2.5 * max_l {
+    let m_near =
+        if bottom_is_pec && a.mid[2] > z_bot_m && b.mid[2] > z_bot_m && dot_h.abs() > 1.0e-12 {
+            let z_img_dist = (a.mid[2] - z_bot_m) + (b.mid[2] - z_bot_m);
             let r_img = rho.hypot(z_img_dist).max(1.0e-9);
             let g_img_static = Complex64::new(-MU0 / (4.0 * PI * r_img), 0.0);
             let mut b_img = b.clone();
@@ -589,12 +615,17 @@ pub(crate) fn mpie_branch_mutual_inductance(
             b_img.dir[2] = -b.dir[2];
             let m_img_exact = -branch_mutual_inductance_free(a, &b_img);
             let dg_rem = dg_xx - g_img_static;
-            return Complex64::new(l_free_ab + m_img_exact, 0.0)
-                + (dot_h * dg_rem + dot_z * dg_zz) * (a.length * b.length);
-        }
-    }
+            Complex64::new(l_free_ab + m_img_exact, 0.0)
+                + (dot_h * dg_rem + dot_z * dg_zz) * (a.length * b.length)
+        } else {
+            Complex64::new(l_free_ab, 0.0) + (dot_h * dg_xx + dot_z * dg_zz) * (a.length * b.length)
+        };
 
-    Complex64::new(l_free_ab, 0.0) + (dot_h * dg_xx + dot_z * dg_zz) * (a.length * b.length)
+    if w_far <= 0.0 {
+        m_near
+    } else {
+        m_near * (1.0 - w_far) + eval_far() * w_far
+    }
 }
 
 /// Full-wave self-potential coefficient of a node (delegates to the unified exact rectangular

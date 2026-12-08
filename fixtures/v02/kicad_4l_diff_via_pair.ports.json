@@ -1,0 +1,49 @@
+{
+  "schema": "rustemx.ports.v1",
+  "ports": [
+    {
+      "name": "P1_TOP_P",
+      "kind": "edge",
+      "z0_ohm": 50.0,
+      "positive": {
+        "mode": "kicad_pad",
+        "footprint": "J1",
+        "pad": "1",
+        "direction_deg": 180.0
+      }
+    },
+    {
+      "name": "P2_TOP_N",
+      "kind": "edge",
+      "z0_ohm": 50.0,
+      "positive": {
+        "mode": "kicad_pad",
+        "footprint": "J2",
+        "pad": "1",
+        "direction_deg": 180.0
+      }
+    },
+    {
+      "name": "P3_BOT_P",
+      "kind": "edge",
+      "z0_ohm": 50.0,
+      "positive": {
+        "mode": "kicad_pad",
+        "footprint": "J3",
+        "pad": "1",
+        "direction_deg": 0.0
+      }
+    },
+    {
+      "name": "P4_BOT_N",
+      "kind": "edge",
+      "z0_ohm": 50.0,
+      "positive": {
+        "mode": "kicad_pad",
+        "footprint": "J4",
+        "pad": "1",
+        "direction_deg": 0.0
+      }
+    }
+  ]
+}

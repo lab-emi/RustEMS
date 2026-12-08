@@ -22,8 +22,8 @@ use rustemx_network::{
 };
 use rustemx_solver::{
     AdjointParamSpec, ExecutionDeviceInfo, FdVerificationEntry, FrequencySweep,
-    ParamGradientReport, SolveConfig, SolverTier, build_mpie_model, build_peec_model, solve_peec,
-    solve_scene, solve_with_adjoint, verify_adjoint_vs_fd,
+    ParamGradientReport, SolveConfig, SolverTier, build_peec_model, build_rwg_current_overlay,
+    build_rwg_mpie_mesh, solve_peec, solve_scene, solve_with_adjoint, verify_adjoint_vs_fd,
 };
 use rustemx_stack::{Stackup, preset_stackup};
 use serde::Serialize;
@@ -948,12 +948,22 @@ fn main() -> ExitCode {
                 None
             };
             let out_overlay_str = if let Some(ov_path) = &out_overlay {
-                let model = match solve_out.resolved_tier {
-                    SolverTier::Peec => build_peec_model(&scene, &solve_cfg),
-                    SolverTier::FullWave | SolverTier::Auto => build_mpie_model(&scene, &solve_cfg),
+                let title = format!(
+                    "{} current density @ {:.2} GHz",
+                    scene.name,
+                    solve_out.sample_freq_hz * 1.0e-9
+                );
+                let ov_res = match solve_out.resolved_tier {
+                    SolverTier::Peec => build_peec_model(&scene, &solve_cfg)
+                        .map(|m| m.build_current_overlay(title, &solve_out.sample_branch_currents)),
+                    SolverTier::FullWave | SolverTier::Auto => {
+                        build_rwg_mpie_mesh(&scene, &solve_cfg).map(|m| {
+                            build_rwg_current_overlay(&m, title, &solve_out.sample_branch_currents)
+                        })
+                    }
                 };
-                let model = match model {
-                    Ok(m) => m,
+                let ov = match ov_res {
+                    Ok(o) => o,
                     Err(e) => {
                         return fail_with(
                             cli.format,
@@ -966,14 +976,6 @@ fn main() -> ExitCode {
                         );
                     }
                 };
-                let ov = model.build_current_overlay(
-                    format!(
-                        "{} current density @ {:.2} GHz",
-                        scene.name,
-                        solve_out.sample_freq_hz * 1.0e-9
-                    ),
-                    &solve_out.sample_branch_currents,
-                );
                 if let Err(e) = ov.write_json(ov_path) {
                     return fail_with(
                         cli.format,
@@ -1087,8 +1089,9 @@ fn main() -> ExitCode {
                 });
             } else if !cli.quiet {
                 println!(
-                    "solve {} [peec]: {} ports, {} freqs, {} nodes, {} branches | passive={} (sv={:.6}) recip={:.2e} | L0={:?} nH, Q_peak={:?}, SRF={:?} GHz",
+                    "solve {} [{}]: {} ports, {} freqs, {} nodes, {} branches | passive={} (sv={:.6}) recip={:.2e} | L0={:?} nH, Q_peak={:?}, SRF={:?} GHz",
                     payload.scene_name,
+                    payload.tier,
                     payload.num_ports,
                     payload.num_frequencies,
                     payload.num_nodes,

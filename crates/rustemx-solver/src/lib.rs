@@ -17,6 +17,7 @@ pub mod layered_green;
 pub mod mpie;
 pub mod peec;
 pub mod pfft;
+pub mod rwg_mpie;
 
 pub use adjoint::{
     AdjointParam, AdjointParamKind, AdjointParamSpec, AdjointSolveOutput, ComplexPair,
@@ -39,6 +40,9 @@ pub use peec::{
     compute_layer_z_em, solve_peec,
 };
 pub use pfft::{GmresStats, PfftOperator, fft_1d_radix2, fft_3d_radix2, solve_pfft_gmres};
+pub use rwg_mpie::{
+    WavePortCalibration, build_rwg_current_overlay, build_rwg_mpie_mesh, solve_rwg_mpie,
+};
 
 use num_complex::Complex64;
 use rusteda_compute::device::DeviceChoice;
@@ -110,7 +114,7 @@ pub fn solve_scene(
             })
         }
         SolverTier::FullWave | SolverTier::Auto => {
-            let out = solve_mpie(scene, cfg, device_choice)?;
+            let out = solve_rwg_mpie(scene, cfg, device_choice)?;
             Ok(UnifiedSolveOutput {
                 network: out.network,
                 resolved_tier: SolverTier::FullWave,

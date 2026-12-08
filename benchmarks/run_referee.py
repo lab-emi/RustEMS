@@ -92,7 +92,11 @@ def build_gmsh_and_palace(
     n_samples: int,
     mesh_scale: float = 1.0,
     order: int = 1,
+    metal_mode: str = "3d",
 ) -> tuple[Path, Path]:
+    if metal_mode not in ("3d", "3d-solid", "sheet"):
+        raise ValueError(f"Unsupported metal_mode '{metal_mode}' (expected '3d', '3d-solid', or 'sheet')")
+    is_solid_3d = metal_mode == "3d-solid"
     stack = scene["stackup"]
     is_ic = stack["domain"] == "ic"
     # Choose OpenCASCADE modeling unit L0: 1 um for IC, 1 mm for PCB.
@@ -116,44 +120,76 @@ def build_gmsh_and_palace(
     span_y = max(y_max - y_min, 1e-3)
     span = max(span_x, span_y)
 
-    # Detect clean single-conductor 2-port microstrip over PEC (ports flush on x_min and x_max
-    # propagating along -X / +X with ONLY ONE non-bottom conductor crossing the port plane!)
-    # Multi-conductor CPW/GCPW/4L transitions MUST use LumpedPorts so Mode 1 isn't a slotline mode.
+    # Detect WavePort-eligible microstrip boards over PEC ground:
+    # - Case A (2-port full-wall): 2 ports flush on x_min (-X) and x_max (+X), 1 non-bottom
+    #   conductor crossing each wall, no vias -> full s_xmin / s_xmax WavePorts.
+    # - Case B (multi-port localized-window): all ports flush on x_min (-X) or x_max (+X),
+    #   no vias, each port separated in Y on its wall so localized WavePort rectangles
+    #   (e.g. 4-port 28 GHz branch-line coupler) isolate each single microstrip mode cleanly!
     bottom_is_pec_pre = stack.get("bottom_boundary") == "perfect_electric_conductor"
     use_waveports = False
-    if bottom_is_pec_pre and len(scene["ports"]) == 2 and not scene.get("vias"):
-        p1, p2 = scene["ports"][0], scene["ports"][1]
-        x1 = p1["positive"]["center_nm"]["x"] * nm_to_u
-        x2 = p2["positive"]["center_nm"]["x"] * nm_to_u
-        c1 = math.cos(math.radians(float(p1["positive"].get("direction_deg", 0.0))))
-        c2 = math.cos(math.radians(float(p2["positive"].get("direction_deg", 0.0))))
-        non_bot_conds = [
-            c for c in scene["conductors"]
-            if next((cl["z_bottom_nm"] for cl in stack["conductors"] if cl["name"] == c["layer"]), 0) >= 0
-        ]
-        # Count how many non-bottom conductors intersect each port plane (x_min and x_max):
-        # WavePort is exact whenever each port plane crosses exactly ONE single microstrip/pad conductor!
-        touch_xmin = sum(
-            1 for c in non_bot_conds
-            if min(pt["x"] * nm_to_u for pt in c["polygon"]["outer"]) <= x_min + 1.0e-3 * span
-        )
-        touch_xmax = sum(
-            1 for c in non_bot_conds
-            if max(pt["x"] * nm_to_u for pt in c["polygon"]["outer"]) >= x_max - 1.0e-3 * span
-        )
-        if (
-            touch_xmin == 1
-            and touch_xmax == 1
-            and abs(x1 - x_min) <= 1.0e-4 * span
-            and abs(x2 - x_max) <= 1.0e-4 * span
-            and c1 < -0.9
-            and c2 > 0.9
-        ):
-            use_waveports = True
+    use_local_waveports = False
+    if bottom_is_pec_pre and len(scene["ports"]) >= 2 and not scene.get("vias") and not scene.get("bondwires"):
+        all_edge_x = True
+        xmin_ports = []
+        xmax_ports = []
+        for p in scene["ports"]:
+            if p.get("negative") is not None:
+                all_edge_x = False
+                break
+            px = p["positive"]["center_nm"]["x"] * nm_to_u
+            cdir = math.cos(math.radians(float(p["positive"].get("direction_deg", 0.0))))
+            if abs(px - x_min) <= 1.0e-3 * span and cdir < -0.9:
+                xmin_ports.append(p)
+            elif abs(px - x_max) <= 1.0e-3 * span and cdir > 0.9:
+                xmax_ports.append(p)
+            else:
+                all_edge_x = False
+                break
+        if all_edge_x and xmin_ports and xmax_ports:
+            non_bot_conds = [
+                c for c in scene["conductors"]
+                if next((cl["z_bottom_nm"] for cl in stack["conductors"] if cl["name"] == c["layer"]), 0) >= 0
+            ]
+            # Check no wide plane (role_override == "plane") touches the port walls (prevents slotline modes)
+            plane_touches_wall = any(
+                (c.get("role_override") == "plane")
+                for c in non_bot_conds
+            )
+            if not plane_touches_wall:
+                touch_xmin = sum(
+                    1 for c in non_bot_conds
+                    if min(pt["x"] * nm_to_u for pt in c["polygon"]["outer"]) <= x_min + 1.0e-3 * span
+                )
+                touch_xmax = sum(
+                    1 for c in non_bot_conds
+                    if max(pt["x"] * nm_to_u for pt in c["polygon"]["outer"]) >= x_max - 1.0e-3 * span
+                )
+                if len(scene["ports"]) == 2 and touch_xmin == 1 and touch_xmax == 1:
+                    use_waveports = True
+                    use_local_waveports = False
+                elif len(scene["ports"]) >= 2:
+                    # Verify each wall's ports are separated enough for clean disjoint WavePort windows
+                    def min_sep(plist: list[dict]) -> float:
+                        if len(plist) < 2:
+                            return float("inf")
+                        ys_p = sorted(pp["positive"]["center_nm"]["y"] * nm_to_u for pp in plist)
+                        return min(ys_p[k + 1] - ys_p[k] for k in range(len(ys_p) - 1))
+                    max_pw = max(pp["positive"]["width_nm"] * nm_to_u for pp in scene["ports"])
+                    if min(min_sep(xmin_ports), min_sep(xmax_ports)) >= 2.2 * max_pw:
+                        use_waveports = True
+                        use_local_waveports = True
 
     # Air box lateral padding: flush on X when using WavePorts; padded when using LumpedPorts.
-    pad_x = 0.25 * span if is_ic else 0.15 * span
-    pad_y = 0.40 * span if is_ic else 0.25 * span
+    # For IC substrates (e.g. 200 um eps_r=11.9 Si wafer), lateral padding must exceed substrate
+    # thickness so electric field lines in silicon aren't truncated inside the near-field!
+    h_sub_u = 0.0
+    if is_ic:
+        for d in stack["dielectrics"]:
+            if d["z_bottom_nm"] < 0:
+                h_sub_u = max(h_sub_u, (d["z_top_nm"] - d["z_bottom_nm"]) * nm_to_u)
+    pad_x = max(1.0 * span, 1.1 * h_sub_u, 180.0) if is_ic else 0.15 * span
+    pad_y = max(1.0 * span, 1.1 * h_sub_u, 180.0) if is_ic else 0.25 * span
     bx0 = x_min if use_waveports else (x_min - pad_x)
     bx1 = x_max if use_waveports else (x_max + pad_x)
     by0, by1 = y_min - pad_y, y_max + pad_y
@@ -163,7 +199,7 @@ def build_gmsh_and_palace(
     cond_map = {c["name"]: c for c in stack["conductors"]}
     max_cond_z = max((c["z_bottom_nm"] + c["thickness_nm"]) * nm_to_u for c in stack["conductors"])
     min_cond_z = min(c["z_bottom_nm"] * nm_to_u for c in stack["conductors"])
-    air_top_cap = max_cond_z + (0.6 * span if is_ic else max(2.0, 0.25 * span))
+    air_top_cap = max_cond_z + (max(1.2 * span, 180.0) if is_ic else max(2.0, 0.25 * span))
     air_bot_cap = min_cond_z - (0.3 * span if is_ic else max(1.0, 0.15 * span))
 
     # Build active dielectric slabs
@@ -184,6 +220,11 @@ def build_gmsh_and_palace(
         # tetrahedral FEM to prevent 1:1500 degenerate sliver tetrahedra in Gmsh/MFEM.
         if not is_ic and "mask" in d["name"].lower() and (zt - zb) < 2.0e-3 * span:
             continue
+        # Skip ultra-thin IC top passivation (< 0.004 * span, e.g. 0.40 um on a 140-350 um spiral)
+        # when its dielectric effect is < 0.4% (verified <= 0.02 fF), preventing non-manifold
+        # 1:300 flat sliver tetrahedra in large multi-inductor IC domains!
+        if is_ic and "passiv" in d["name"].lower() and (zt - zb) < 4.0e-3 * span:
+            continue
         if slabs and abs(zb - slabs[-1]["zt"]) > 1.0e-6:
             # Close any tiny skipped solder-mask gap by extending the air slab flush to dielectric top
             if eps_r <= 1.001 and sigma == 0.0:
@@ -202,24 +243,64 @@ def build_gmsh_and_palace(
     # Ensure there is an air box above the highest conductor
     z_bot_dom = slabs[0]["zb"]
     z_top_dom = slabs[-1]["zt"]
+    bottom_is_pec = stack.get("bottom_boundary") == "perfect_electric_conductor"
 
     def layer_z_sheet(layer_name: str) -> float:
         cl = cond_map[layer_name]
         # Place bottom-side copper (z_bottom < 0, e.g. B.Cu) at its top dielectric interface (z=0),
+        # internal planes whose top face bounds an upper dielectric slab (e.g. In1.Cu at 727..762 um
+        # flush with RO4350B_Top at 762 um) at their top face (matching compute_layer_z_em!),
         # and upper layers at their bottom dielectric interface so dielectric thickness H is exact.
-        if cl["z_bottom_nm"] < 0:
-            return (cl["z_bottom_nm"] + cl["thickness_nm"]) * nm_to_u
-        return cl["z_bottom_nm"] * nm_to_u
+        zb = cl["z_bottom_nm"]
+        zt = zb + cl["thickness_nm"]
+        if zb < 0:
+            return zt * nm_to_u
+        if cl.get("role") == "plane":
+            touches_upper = any(
+                d["z_bottom_nm"] == zt and eval_eps_r_and_tand(d["model"], f_mid_hz)[0] > 1.5
+                for d in diels
+            )
+            touches_lower = any(
+                d["z_top_nm"] == zb and eval_eps_r_and_tand(d["model"], f_mid_hz)[0] > 1.5
+                for d in diels
+            )
+            if touches_upper and not touches_lower:
+                return zt * nm_to_u
+        return zb * nm_to_u
+
+    def is_layer_extruded_3d(layer_name: str) -> bool:
+        if metal_mode not in ("3d", "3d-solid"):
+            return False
+        cl = cond_map[layer_name]
+        if bottom_is_pec and abs(layer_z_sheet(layer_name) - z_bot_dom) < 1e-6:
+            return False
+        # Keep internal PCB reference planes (role == "plane") as 2D sheets on the dielectric
+        # interface so curved antipad holes and via barrels fragment cleanly without 35 um slivers.
+        if not is_ic and cl.get("role") == "plane":
+            return False
+        t_nm = float(cl["thickness_nm"])
+        # Extrude thick IC top metals (>= 1.5 um: TopMetal1/TopMetal2) and PCB signal copper (>= 17 um)
+        return (t_nm >= 1500.0) if is_ic else (t_nm >= 17000.0)
+
+    def layer_z_range(layer_name: str) -> tuple[float, float]:
+        if is_layer_extruded_3d(layer_name):
+            cl = cond_map[layer_name]
+            zb = cl["z_bottom_nm"] * nm_to_u
+            zt = (cl["z_bottom_nm"] + cl["thickness_nm"]) * nm_to_u
+            return (zb, zt)
+        zs = layer_z_sheet(layer_name)
+        return (zs, zs)
 
     # Determine available reference ground plane elevations for vertical edge/lumped ports
     plane_layers = [c for c in stack["conductors"] if c["role"] == "plane"]
-    plane_z_list = [layer_z_sheet(c["name"]) for c in plane_layers]
+    plane_z_list = [(layer_z_range(c["name"]), c["name"]) for c in plane_layers]
 
-    def nearest_ref_z(z_sig: float) -> float:
-        cands = [zp for zp in plane_z_list if abs(zp - z_sig) > 1e-4]
+    def nearest_ref_range(z_sig_lo: float, z_sig_hi: float) -> tuple[float, float]:
+        z_mid = 0.5 * (z_sig_lo + z_sig_hi)
+        cands = [zr for (zr, _) in plane_z_list if abs(0.5 * (zr[0] + zr[1]) - z_mid) > 1e-4]
         if cands:
-            return min(cands, key=lambda zp: abs(zp - z_sig))
-        return z_bot_dom
+            return min(cands, key=lambda zr: abs(0.5 * (zr[0] + zr[1]) - z_mid))
+        return (z_bot_dom, z_bot_dom)
 
     # Construct Gmsh OpenCASCADE .geo script
     geo: list[str] = [
@@ -238,11 +319,11 @@ def build_gmsh_and_palace(
         lc_fine = min(lc_fine, max(min_port_w * 0.35, 0.10) * mesh_scale)
         lc_coarse = min(lc_coarse, 1.2 * mesh_scale)
     else:
-        # Resolve IC trace widths and 4-6 um gaps cleanly on metal while keeping outer air coarse!
-        lc_fine = min(lc_fine, max(min_port_w * 0.55, 3.5) * mesh_scale)
-        lc_coarse = min(lc_coarse, max(span / 4.5, 35.0) * mesh_scale)
+        # Resolve IC trace widths & gaps cleanly on metal while grading outer silicon/air coarsely!
+        lc_fine = min(lc_fine, max(min_port_w * 0.50, 3.2) * mesh_scale)
+        lc_coarse = max(span * 0.55, 85.0) * mesh_scale
 
-    geo.append(f"Mesh.CharacteristicLengthMin = {lc_fine * 0.4:.6g};")
+    geo.append(f"Mesh.CharacteristicLengthMin = {lc_fine * 0.35:.6g};")
     geo.append(f"Mesh.CharacteristicLengthMax = {lc_coarse:.6g};")
 
     # 1. Create dielectric volume boxes
@@ -258,7 +339,8 @@ def build_gmsh_and_palace(
         )
         vol_ids.append(vid)
 
-    # 2. Create 2D planar conductor sheets at each layer's interface elevation
+    # 2. Create 2D planar conductor polygons at each layer's base elevation (to be extruded in 3d mode
+    #    for thick layers, or kept as 2D sheets for thin layers / sheet mode).
     pt_id = 1000
     line_id = 10000
     loop_id = 50000
@@ -273,11 +355,18 @@ def build_gmsh_and_palace(
 
         def add_ring(ring: list[tuple[float, float]]) -> int:
             nonlocal pt_id, line_id, loop_id
+            # Decimate high-vertex curved KiCad antipad/pad rings (e.g. 76-vertex circles with
+            # 10 um micro-chords) so 3D extrusion never creates degenerate micro-sliver faces!
+            min_chord = (
+                max(lc_fine * 0.45, 0.08)
+                if (not is_ic and len(ring) > 16)
+                else (1.0e-5 * span)
+            )
             cleaned: list[tuple[float, float]] = []
             for x, y in ring:
-                if not cleaned or math.hypot(x - cleaned[-1][0], y - cleaned[-1][1]) > 1.0e-5 * span:
+                if not cleaned or math.hypot(x - cleaned[-1][0], y - cleaned[-1][1]) > min_chord:
                     cleaned.append((x, y))
-            if len(cleaned) > 1 and math.hypot(cleaned[0][0] - cleaned[-1][0], cleaned[0][1] - cleaned[-1][1]) <= 1.0e-5 * span:
+            while len(cleaned) > 3 and math.hypot(cleaned[0][0] - cleaned[-1][0], cleaned[0][1] - cleaned[-1][1]) <= min_chord:
                 cleaned.pop()
             pids = []
             for x, y in cleaned:
@@ -301,8 +390,6 @@ def build_gmsh_and_palace(
         surf_id += 1
         geo.append(f"Plane Surface({surf_id}) = {{{', '.join(map(str, loops))}}};")
         return surf_id
-
-    # (layer_z_sheet defined above)
 
     def split_keyhole_ring(ring: list[tuple[float, float]]) -> list[list[tuple[float, float]]]:
         """Decompose KiCad keyhole-slit rings into disjoint non-self-touching (outer, holes)."""
@@ -364,7 +451,10 @@ def build_gmsh_and_palace(
 
     for shape in scene["conductors"]:
         lname = shape["layer"]
-        z_sheet = layer_z_sheet(lname)
+        if bottom_is_pec and abs(layer_z_sheet(lname) - z_bot_dom) < 1e-6:
+            # Infinite bottom PEC ground plane is already s_zbot; skip redundant surface.
+            continue
+        z_base = layer_z_range(lname)[0]
         raw_outer = [(p["x"] * nm_to_u, p["y"] * nm_to_u) for p in shape["polygon"]["outer"]]
         holes = [[(p["x"] * nm_to_u, p["y"] * nm_to_u) for p in h] for h in shape["polygon"].get("holes", [])]
         parts = split_keyhole_ring(raw_outer)
@@ -372,43 +462,97 @@ def build_gmsh_and_palace(
             continue
         outer = parts[0]
         holes.extend(parts[1:])
-        sid = add_planar_poly(outer, z_sheet, holes)
+        sid = add_planar_poly(outer, z_base, holes)
         cond_surfs_by_layer.setdefault(lname, []).append(sid)
-        cond_meta.append((sid, lname, z_sheet))
+        cond_meta.append((sid, lname, z_base))
 
-    # 3. Create vertical via sheets (cross-prism sheets for clean 2D-embedded FEM conductance)
+    # Helper: point-in-polygon test in modeling units to check whether a via pierces an intermediate
+    # 3D extruded metal layer cleanly (vs passing through an antipad hole).
+    def pt_in_ring(px: float, py: float, ring: list[tuple[float, float]]) -> bool:
+        inside = False
+        n = len(ring)
+        j = n - 1
+        for i in range(n):
+            xi, yi = ring[i]
+            xj, yj = ring[j]
+            if ((yi > py) != (yj > py)) and (px < (xj - xi) * (py - yi) / (yj - yi + 1e-30) + xi):
+                inside = not inside
+            j = i
+        return inside
+
+    def via_hits_layer_copper(cx: float, cy: float, lname: str) -> bool:
+        for sh in scene["conductors"]:
+            if sh["layer"] != lname:
+                continue
+            outer = [(p["x"] * nm_to_u, p["y"] * nm_to_u) for p in sh["polygon"]["outer"]]
+            if not pt_in_ring(cx, cy, outer):
+                continue
+            in_hole = any(
+                pt_in_ring(cx, cy, [(p["x"] * nm_to_u, p["y"] * nm_to_u) for p in h])
+                for h in sh["polygon"].get("holes", [])
+            )
+            if not in_hole:
+                return True
+        return False
+
+    # 3. Create vertical via sheets strictly inside dielectric intervals between conductor faces!
     via_surfs: list[int] = []
+    via_seg_boxes: list[tuple[float, float, float, float, float, float]] = []
     for via in scene.get("vias", []):
         cx = via["center_nm"]["x"] * nm_to_u
         cy = via["center_nm"]["y"] * nm_to_u
         r = max(via["radius_nm"] * nm_to_u, lc_fine * 0.25)
-        z0 = layer_z_sheet(via["lower_layer"])
-        z1 = layer_z_sheet(via["upper_layer"])
-        if abs(z1 - z0) < 1e-6:
+        r_lo = layer_z_range(via["lower_layer"])
+        r_hi = layer_z_range(via["upper_layer"])
+        if r_lo[0] > r_hi[0]:
+            r_lo, r_hi = r_hi, r_lo
+        z_start = r_lo[1]
+        z_end = r_hi[0]
+        if z_end - z_start < 1e-6:
             continue
-        zlo, zhi = min(z0, z1), max(z0, z1)
-        # Model via barrel cleanly as a square prism of 4 vertical faces (perimeter = 2*pi*r -> side = pi*r/2)
+        # Subtract any intermediate 3D metal layer intervals that this via contacts so the via sheet
+        # never protrudes into an excluded 3D metal cavity!
+        cut_intervals: list[tuple[float, float]] = []
+        for cl in stack["conductors"]:
+            ln = cl["name"]
+            if not is_layer_extruded_3d(ln):
+                continue
+            za, zb = layer_z_range(ln)
+            if za >= z_start - 1e-6 and zb <= z_end + 1e-6 and via_hits_layer_copper(cx, cy, ln):
+                cut_intervals.append((za, zb))
+        cut_intervals.sort()
+        sub_spans: list[tuple[float, float]] = []
+        cur_z = z_start
+        for ca, cb in cut_intervals:
+            if ca > cur_z + 1e-6:
+                sub_spans.append((cur_z, ca))
+            cur_z = max(cur_z, cb)
+        if z_end > cur_z + 1e-6:
+            sub_spans.append((cur_z, z_end))
+
         hs = 0.5 * (0.5 * math.pi * r)
         corners = [(cx - hs, cy - hs), (cx + hs, cy - hs), (cx + hs, cy + hs), (cx - hs, cy + hs)]
-        for k in range(4):
-            ax, ay = corners[k]
-            bx, by = corners[(k + 1) % 4]
-            pts3 = [(ax, ay, zlo), (bx, by, zlo), (bx, by, zhi), (ax, ay, zhi)]
-            pids = []
-            for x, y, z in pts3:
-                pt_id += 1
-                geo.append(f"Point({pt_id}) = {{{x:.6g}, {y:.6g}, {z:.6g}, {lc_fine:.6g}}};")
-                pids.append(pt_id)
-            lids = []
-            for m in range(4):
-                line_id += 1
-                geo.append(f"Line({line_id}) = {{{pids[m]}, {pids[(m + 1) % 4]}}};")
-                lids.append(line_id)
-            loop_id += 1
-            geo.append(f"Curve Loop({loop_id}) = {{{', '.join(map(str, lids))}}};")
-            surf_id += 1
-            geo.append(f"Plane Surface({surf_id}) = {{{loop_id}}};")
-            via_surfs.append(surf_id)
+        for zlo, zhi in sub_spans:
+            for k in range(4):
+                ax, ay = corners[k]
+                bx, by = corners[(k + 1) % 4]
+                pts3 = [(ax, ay, zlo), (bx, by, zlo), (bx, by, zhi), (ax, ay, zhi)]
+                pids = []
+                for x, y, z in pts3:
+                    pt_id += 1
+                    geo.append(f"Point({pt_id}) = {{{x:.6g}, {y:.6g}, {z:.6g}, {lc_fine:.6g}}};")
+                    pids.append(pt_id)
+                lids = []
+                for m in range(4):
+                    line_id += 1
+                    geo.append(f"Line({line_id}) = {{{pids[m]}, {pids[(m + 1) % 4]}}};")
+                    lids.append(line_id)
+                loop_id += 1
+                geo.append(f"Curve Loop({loop_id}) = {{{', '.join(map(str, lids))}}};")
+                surf_id += 1
+                geo.append(f"Plane Surface({surf_id}) = {{{loop_id}}};")
+                via_surfs.append(surf_id)
+            via_seg_boxes.append((cx - hs, cx + hs, cy - hs, cy + hs, zlo, zhi))
 
     # 3b. Create 3D JEDEC bondwire arch surfaces (square-prism equivalent-perimeter wire segments,
     # matching the exact cubic Bezier polyline in rustemx-geom::BondwireArch::sample_polyline_m!).
@@ -443,7 +587,6 @@ def build_gmsh_and_palace(
             if seg_l < 1e-9:
                 continue
             tx, ty, tz = dx / seg_l, dy / seg_l, dz / seg_l
-            # Lateral vector u_lat perpendicular to wire tangent in XY, plus normal v_n = t x u_lat
             lat_n = math.hypot(tx, ty)
             if lat_n > 1e-6:
                 ux, uy, uz = -ty / lat_n, tx / lat_n, 0.0
@@ -452,7 +595,6 @@ def build_gmsh_and_palace(
             vx = ty * uz - tz * uy
             vy = tz * ux - tx * uz
             vz = tx * uy - ty * ux
-            # 4 corners at ends a and b (with tiny overlap 0.5*hs along tangent so joints stitch cleanly)
             o = 0.35 * hs if si > 0 else 0.0
             e = 0.35 * hs if si < segs - 1 else 0.0
             aa = (a[0] - o * tx, a[1] - o * ty, a[2] - o * tz)
@@ -484,97 +626,148 @@ def build_gmsh_and_palace(
                     min(p[2] for p in pts3), max(p[2] for p in pts3),
                 ))
 
-    # 4. Create LumpedPort vertical (or delta-gap) sheets (skipped when using WavePorts on s_xmin/s_xmax!)
+    # 4. Create LumpedPort sheets OR localized multi-port WavePort windows on s_xmin / s_xmax.
     port_surfs: list[tuple[int, int, str, float, tuple[float, float, float, float, float, float]]] = []
-    for port in ([] if use_waveports else scene["ports"]):
-        pidx = int(port["index"])
-        z0_ohm = float(port.get("z0_ohm", 50.0))
-        pos = port["positive"]
-        px = pos["center_nm"]["x"] * nm_to_u
-        py = pos["center_nm"]["y"] * nm_to_u
-        pw = max(pos["width_nm"] * nm_to_u, lc_fine * 0.5)
-        z_sig = layer_z_sheet(pos["layer"])
-        ang = math.radians(float(pos.get("direction_deg", 0.0)))
-        # Transverse tangent vector perpendicular to propagation direction
-        tx, ty = -math.sin(ang), math.cos(ang)
+    local_wp_surfs: list[tuple[int, int, tuple[float, float, float, float, float, float]]] = []
+    if use_waveports and use_local_waveports:
+        # Localized WavePort windows on x_min and x_max walls for multi-port microstrip circuits
+        # (e.g. 4-port 28 GHz branch-line coupler).
+        by_wall: dict[str, list[dict]] = {"xmin": [], "xmax": []}
+        for p in scene["ports"]:
+            px = p["positive"]["center_nm"]["x"] * nm_to_u
+            key = "xmin" if abs(px - x_min) <= 1.0e-3 * span else "xmax"
+            by_wall[key].append(p)
+        for wall_key, plist in by_wall.items():
+            x_w = bx0 if wall_key == "xmin" else bx1
+            ys_sorted = sorted(pp["positive"]["center_nm"]["y"] * nm_to_u for pp in plist)
+            min_dy = min(
+                (ys_sorted[k + 1] - ys_sorted[k] for k in range(len(ys_sorted) - 1)),
+                default=span_y,
+            )
+            for p in plist:
+                pidx = int(p["index"])
+                py = p["positive"]["center_nm"]["y"] * nm_to_u
+                pw = p["positive"]["width_nm"] * nm_to_u
+                z_sig_lo, z_sig_hi = layer_z_range(p["positive"]["layer"])
+                h_sub = max(z_sig_lo - z_bot_dom, pw * 0.5)
+                hw = min(max(2.5 * pw, 2.5 * h_sub), 0.44 * min_dy)
+                wy0 = max(by0 + 1e-4, py - hw)
+                wy1 = min(by1 - 1e-4, py + hw)
+                wz0 = z_bot_dom
+                wz1 = min(z_top_dom - 1e-4, z_sig_hi + 5.0 * h_sub)
+                pts3 = [(x_w, wy0, wz0), (x_w, wy1, wz0), (x_w, wy1, wz1), (x_w, wy0, wz1)]
+                pids = []
+                for x, y, z in pts3:
+                    pt_id += 1
+                    geo.append(f"Point({pt_id}) = {{{x:.6g}, {y:.6g}, {z:.6g}, {lc_fine:.6g}}};")
+                    pids.append(pt_id)
+                lids = []
+                for m in range(4):
+                    line_id += 1
+                    geo.append(f"Line({line_id}) = {{{pids[m]}, {pids[(m + 1) % 4]}}};")
+                    lids.append(line_id)
+                loop_id += 1
+                geo.append(f"Curve Loop({loop_id}) = {{{', '.join(map(str, lids))}}};")
+                surf_id += 1
+                geo.append(f"Plane Surface({surf_id}) = {{{loop_id}}};")
+                local_wp_surfs.append((pidx, surf_id, (x_w, x_w, wy0, wy1, wz0, wz1)))
+    elif not use_waveports:
+        for port in scene["ports"]:
+            pidx = int(port["index"])
+            z0_ohm = float(port.get("z0_ohm", 50.0))
+            pos = port["positive"]
+            px = pos["center_nm"]["x"] * nm_to_u
+            py = pos["center_nm"]["y"] * nm_to_u
+            pw = max(pos["width_nm"] * nm_to_u, lc_fine * 0.5)
+            z_sig_lo, z_sig_hi = layer_z_range(pos["layer"])
+            ang = math.radians(float(pos.get("direction_deg", 0.0)))
+            tx, ty = -math.sin(ang), math.cos(ang)
 
-        if port.get("negative") is not None:
-            neg = port["negative"]
-            nx = neg["center_nm"]["x"] * nm_to_u
-            ny = neg["center_nm"]["y"] * nm_to_u
-            z_neg = layer_z_sheet(neg["layer"])
-            if abs(z_sig - z_neg) < 1e-6:
-                # Planar horizontal delta-gap port sheet between positive and negative pads
-                dx, dy = nx - px, ny - py
-                dist = max(math.hypot(dx, dy), 1e-4)
-                ux, uy = -dy / dist * (0.5 * pw), dx / dist * (0.5 * pw)
-                pts3 = [
-                    (px - ux, py - uy, z_sig),
-                    (px + ux, py + uy, z_sig),
-                    (nx + ux, ny + uy, z_sig),
-                    (nx - ux, ny - uy, z_sig),
-                ]
-                direction = "+X" if abs(dx) >= abs(dy) else "+Y"
-                bbox = (
-                    min(p[0] for p in pts3), max(p[0] for p in pts3),
-                    min(p[1] for p in pts3), max(p[1] for p in pts3),
-                    z_sig - 1e-4, z_sig + 1e-4,
-                )
+            if port.get("negative") is not None:
+                neg = port["negative"]
+                nx = neg["center_nm"]["x"] * nm_to_u
+                ny = neg["center_nm"]["y"] * nm_to_u
+                z_neg_lo, z_neg_hi = layer_z_range(neg["layer"])
+                if abs(z_sig_lo - z_neg_lo) < 1e-6:
+                    dx, dy = nx - px, ny - py
+                    dist = max(math.hypot(dx, dy), 1e-4)
+                    ux, uy = -dy / dist * (0.5 * pw), dx / dist * (0.5 * pw)
+                    z_p = z_sig_lo
+                    pts3 = [
+                        (px - ux, py - uy, z_p),
+                        (px + ux, py + uy, z_p),
+                        (nx + ux, ny + uy, z_p),
+                        (nx - ux, ny - uy, z_p),
+                    ]
+                    direction = "+X" if abs(dx) >= abs(dy) else "+Y"
+                    bbox = (
+                        min(p[0] for p in pts3), max(p[0] for p in pts3),
+                        min(p[1] for p in pts3), max(p[1] for p in pts3),
+                        z_p - 1e-4, z_p + 1e-4,
+                    )
+                else:
+                    if z_sig_lo >= z_neg_hi - 1e-6:
+                        zlo, zhi = z_neg_hi, z_sig_lo
+                        direction = "+Z"
+                    else:
+                        zlo, zhi = z_sig_hi, z_neg_lo
+                        direction = "-Z"
+                    pts3 = [
+                        (px - 0.5 * pw * tx, py - 0.5 * pw * ty, zlo),
+                        (px + 0.5 * pw * tx, py + 0.5 * pw * ty, zlo),
+                        (px + 0.5 * pw * tx, py + 0.5 * pw * ty, zhi),
+                        (px - 0.5 * pw * tx, py - 0.5 * pw * ty, zhi),
+                    ]
+                    bbox = (
+                        min(p[0] for p in pts3), max(p[0] for p in pts3),
+                        min(p[1] for p in pts3), max(p[1] for p in pts3),
+                        zlo, zhi,
+                    )
             else:
-                zlo, zhi = min(z_sig, z_neg), max(z_sig, z_neg)
+                z_ref_lo, z_ref_hi = nearest_ref_range(z_sig_lo, z_sig_hi)
+                if abs(z_sig_lo - z_ref_hi) < 1e-5 and abs(z_sig_hi - z_ref_lo) < 1e-5:
+                    z_ref_lo, z_ref_hi = z_bot_dom, z_bot_dom
+                if z_sig_lo >= z_ref_hi - 1e-6:
+                    zlo, zhi = z_ref_hi, z_sig_lo
+                    direction = "+Z"
+                else:
+                    zlo, zhi = z_sig_hi, z_ref_lo
+                    direction = "-Z"
                 pts3 = [
                     (px - 0.5 * pw * tx, py - 0.5 * pw * ty, zlo),
                     (px + 0.5 * pw * tx, py + 0.5 * pw * ty, zlo),
                     (px + 0.5 * pw * tx, py + 0.5 * pw * ty, zhi),
                     (px - 0.5 * pw * tx, py - 0.5 * pw * ty, zhi),
                 ]
-                direction = "+Z" if z_sig >= z_neg else "-Z"
                 bbox = (
                     min(p[0] for p in pts3), max(p[0] for p in pts3),
                     min(p[1] for p in pts3), max(p[1] for p in pts3),
                     zlo, zhi,
                 )
-        else:
-            # Vertical lumped port from nearest reference ground plane to signal z_sig
-            z_ref = nearest_ref_z(z_sig)
-            if abs(z_sig - z_ref) < 1e-5:
-                z_ref = z_bot_dom
-            zlo, zhi = min(z_sig, z_ref), max(z_sig, z_ref)
-            pts3 = [
-                (px - 0.5 * pw * tx, py - 0.5 * pw * ty, zlo),
-                (px + 0.5 * pw * tx, py + 0.5 * pw * ty, zlo),
-                (px + 0.5 * pw * tx, py + 0.5 * pw * ty, zhi),
-                (px - 0.5 * pw * tx, py - 0.5 * pw * ty, zhi),
-            ]
-            direction = "+Z" if z_sig >= z_ref else "-Z"
-            bbox = (
-                min(p[0] for p in pts3), max(p[0] for p in pts3),
-                min(p[1] for p in pts3), max(p[1] for p in pts3),
-                zlo, zhi,
-            )
 
-        pids = []
-        for x, y, z in pts3:
-            pt_id += 1
-            geo.append(f"Point({pt_id}) = {{{x:.6g}, {y:.6g}, {z:.6g}, {lc_fine:.6g}}};")
-            pids.append(pt_id)
-        lids = []
-        for m in range(4):
-            line_id += 1
-            geo.append(f"Line({line_id}) = {{{pids[m]}, {pids[(m + 1) % 4]}}};")
-            lids.append(line_id)
-        loop_id += 1
-        geo.append(f"Curve Loop({loop_id}) = {{{', '.join(map(str, lids))}}};")
-        surf_id += 1
-        geo.append(f"Plane Surface({surf_id}) = {{{loop_id}}};")
-        port_surfs.append((pidx, surf_id, direction, z0_ohm, bbox))
+            pids = []
+            for x, y, z in pts3:
+                pt_id += 1
+                geo.append(f"Point({pt_id}) = {{{x:.6g}, {y:.6g}, {z:.6g}, {lc_fine:.6g}}};")
+                pids.append(pt_id)
+            lids = []
+            for m in range(4):
+                line_id += 1
+                geo.append(f"Line({line_id}) = {{{pids[m]}, {pids[(m + 1) % 4]}}};")
+                lids.append(line_id)
+            loop_id += 1
+            geo.append(f"Curve Loop({loop_id}) = {{{', '.join(map(str, lids))}}};")
+            surf_id += 1
+            geo.append(f"Plane Surface({surf_id}) = {{{loop_id}}};")
+            port_surfs.append((pidx, surf_id, direction, z0_ohm, bbox))
 
-    # 5. Merge overlapping polygons per conductor layer ONLY when shapes actually overlap,
-    # keeping track of connected-component bounding boxes so post-fragment tagging never misses
-    # a merged surface!
+    # 5. Merge overlapping shapes per layer; in 3d mode extrude thick layers into 3D volumes,
+    #    union overlapping 3D metal volumes, and subtract them cleanly from dielectric slabs!
     slab_interfaces = {slab["zb"] for slab in slabs} | {slab["zt"] for slab in slabs}
-    merged_cond_surfs: list[str] = []
+    merged_2d_cond_surfs: list[str] = []
+    extruded_3d_vols: list[str] = []
     layer_query_boxes: dict[str, list[tuple[float, float, float, float]]] = {}
+
     for li, (lname, sids) in enumerate(cond_surfs_by_layer.items()):
         shapes_on = [s for s in scene["conductors"] if s["layer"] == lname]
         boxes = []
@@ -586,7 +779,6 @@ def build_gmsh_and_palace(
                 min(p["y"] for p in pts) * nm_to_u,
                 max(p["y"] for p in pts) * nm_to_u,
             ))
-        # Union-find connected components of overlapping bounding boxes
         n_sh = len(sids)
         parent = list(range(n_sh))
         def find(i: int) -> int:
@@ -605,37 +797,109 @@ def build_gmsh_and_palace(
         comps: dict[int, list[int]] = {}
         for i in range(n_sh):
             comps.setdefault(find(i), []).append(i)
+
         qboxes: list[tuple[float, float, float, float]] = []
+        extrude_this = is_layer_extruded_3d(lname)
+        t_u = float(cond_map[lname]["thickness_nm"]) * nm_to_u
+
         for ci, idxs in enumerate(comps.values()):
-            if len(idxs) == 1:
-                merged_cond_surfs.append(str(sids[idxs[0]]))
-                qboxes.append(boxes[idxs[0]])
+            qboxes.append((
+                min(boxes[k][0] for k in idxs),
+                max(boxes[k][1] for k in idxs),
+                min(boxes[k][2] for k in idxs),
+                max(boxes[k][3] for k in idxs),
+            ))
+            if extrude_this:
+                comp_vols: list[str] = []
+                for ki, idx in enumerate(idxs):
+                    sid = sids[idx]
+                    vname = f"ext_{li}_{ci}_{ki}"
+                    geo.append(f"{vname}[] = Extrude {{0, 0, {t_u:.6g}}} {{ Surface{{{sid}}}; }};")
+                    comp_vols.append(f"{vname}[1]")
+                if len(comp_vols) == 1:
+                    extruded_3d_vols.append(comp_vols[0])
+                else:
+                    head_v = comp_vols[0]
+                    tail_v = ", ".join(comp_vols[1:])
+                    geo.append(
+                        f"u_vol_{li}_{ci}[] = BooleanUnion{{ Volume{{{head_v}}}; Delete; }}"
+                        f"{{ Volume{{{tail_v}}}; Delete; }};"
+                    )
+                    extruded_3d_vols.append(f"u_vol_{li}_{ci}[]")
             else:
-                head_s = sids[idxs[0]]
-                tail_s = ", ".join(str(sids[k]) for k in idxs[1:])
-                geo.append(
-                    f"u_cond_{li}_{ci}[] = BooleanUnion{{ Surface{{{head_s}}}; Delete; }}"
-                    f"{{ Surface{{{tail_s}}}; Delete; }};"
-                )
-                merged_cond_surfs.append(f"u_cond_{li}_{ci}[]")
-                qboxes.append((
-                    min(boxes[k][0] for k in idxs),
-                    max(boxes[k][1] for k in idxs),
-                    min(boxes[k][2] for k in idxs),
-                    max(boxes[k][3] for k in idxs),
-                ))
+                if len(idxs) == 1:
+                    merged_2d_cond_surfs.append(str(sids[idxs[0]]))
+                else:
+                    head_s = sids[idxs[0]]
+                    tail_s = ", ".join(str(sids[k]) for k in idxs[1:])
+                    geo.append(
+                        f"u_cond_{li}_{ci}[] = BooleanUnion{{ Surface{{{head_s}}}; Delete; }}"
+                        f"{{ Surface{{{tail_s}}}; Delete; }};"
+                    )
+                    merged_2d_cond_surfs.append(f"u_cond_{li}_{ci}[]")
         layer_query_boxes[lname] = qboxes
 
-    all_surf_refs = merged_cond_surfs + [str(s) for s in via_surfs] + [str(s) for s in bw_surfs] + [str(p[1]) for p in port_surfs]
-    geo.append(
-        f"BooleanFragments{{ Volume{{{', '.join(map(str, vol_ids))}}}; Delete; }}"
-        f"{{ Surface{{{', '.join(all_surf_refs)}}}; Delete; }}"
+    # In 3d cavity mode, cut 3D metal volumes out of dielectric slabs leaving watertight cavities;
+    # in 3d-solid mode, keep solid conducting metal volumes inside BooleanFragments for exact volumetric Maxwell!
+    solid_metal_layers: list[tuple[int, dict, float, float]] = []
+    if extruded_3d_vols and not is_solid_3d:
+        geo.append(
+            f"v_diels[] = BooleanDifference{{ Volume{{{', '.join(map(str, vol_ids))}}}; Delete; }}"
+            f"{{ Volume{{{', '.join(extruded_3d_vols)}}}; Delete; }};"
+        )
+        diel_vol_expr = "v_diels[]"
+    elif extruded_3d_vols and is_solid_3d:
+        diel_vol_expr = ", ".join(list(map(str, vol_ids)) + extruded_3d_vols)
+    else:
+        diel_vol_expr = ", ".join(map(str, vol_ids))
+
+    all_surf_refs = (
+        merged_2d_cond_surfs
+        + [str(s) for s in via_surfs]
+        + [str(s) for s in bw_surfs]
+        + [str(p[1]) for p in port_surfs]
+        + [str(wp[1]) for wp in local_wp_surfs]
     )
+    if all_surf_refs:
+        geo.append(
+            f"BooleanFragments{{ Volume{{{diel_vol_expr}}}; Delete; }}"
+            f"{{ Surface{{{', '.join(all_surf_refs)}}}; Delete; }}"
+        )
+    elif len(slabs) > 1 or (extruded_3d_vols and is_solid_3d):
+        geo.append(f"BooleanFragments{{ Volume{{{diel_vol_expr}}}; Delete; }}{{}}")
     geo.append("Coherence;")
 
-    # 6. Tag Physical Volumes and Physical Surfaces cleanly using bounding-box queries!
+    # 6. Tag Physical Volumes and Physical Surfaces cleanly using exact topology + bounding boxes!
     eps_tol = max(1.0e-4 * span, 1.0e-4)
-    # Volumes by dielectric slab z-range
+    geo.append(
+        f"v_all_dom[] = Volume In BoundingBox {{"
+        f"{bx0 - eps_tol:.6g}, {by0 - eps_tol:.6g}, {z_bot_dom - eps_tol:.6g}, "
+        f"{bx1 + eps_tol:.6g}, {by1 + eps_tol:.6g}, {z_top_dom + eps_tol:.6g}}};"
+    )
+    geo.append("s_ext[] = CombinedBoundary{ Volume{v_all_dom[]}; };")
+    geo.append("s_vol_bdy[] = Abs(Boundary{ Volume{v_all_dom[]}; });")
+
+    # In 3d-solid mode, tag solid conducting metal volumes FIRST so dielectric slabs exclude them cleanly!
+    geo.append("v_solid_metal_all[] = {};")
+    if is_solid_3d:
+        for li, cl in enumerate(stack["conductors"]):
+            lname = cl["name"]
+            if lname not in cond_surfs_by_layer or not is_layer_extruded_3d(lname):
+                continue
+            zb_l, zt_l = layer_z_range(lname)
+            mattr = 50 + li
+            geo.append(
+                f"v_m_{li}[] = Volume In BoundingBox {{"
+                f"{bx0 - eps_tol:.6g}, {by0 - eps_tol:.6g}, {zb_l - eps_tol:.6g}, "
+                f"{bx1 + eps_tol:.6g}, {by1 + eps_tol:.6g}, {zt_l + eps_tol:.6g}}};"
+            )
+            geo.append(f"If (#v_m_{li}[] > 0)")
+            geo.append(f"  Physical Volume({mattr}) = {{v_m_{li}[]}};")
+            geo.append(f"  v_solid_metal_all[] += {{v_m_{li}[]}};")
+            geo.append("EndIf")
+            solid_metal_layers.append((mattr, cl, zb_l, zt_l))
+
+    # Volumes by dielectric slab z-range (excluding any solid metal volumes)
     for i, slab in enumerate(slabs):
         attr = i + 1
         geo.append(
@@ -643,6 +907,8 @@ def build_gmsh_and_palace(
             f"{bx0 - eps_tol:.6g}, {by0 - eps_tol:.6g}, {slab['zb'] - eps_tol:.6g}, "
             f"{bx1 + eps_tol:.6g}, {by1 + eps_tol:.6g}, {slab['zt'] + eps_tol:.6g}}};"
         )
+        if is_solid_3d:
+            geo.append(f"v_{attr}[] -= {{v_solid_metal_all[]}};")
         geo.append(f"Physical Volume({attr}) = {{v_{attr}[]}};")
 
     # Outer domain boundary surfaces (Absorbing + optional bottom PEC)
@@ -671,12 +937,15 @@ def build_gmsh_and_palace(
         f"{bx1 + eps_tol:.6g}, {by1 + eps_tol:.6g}, {z_bot_dom + eps_tol:.6g}}};"
     )
 
+    # Exact 3D excluded metal cavity walls = exterior boundary of dielectric domain minus outer box walls!
+    geo.append("s_all_3d_metal[] = s_ext[];")
+    geo.append("s_all_3d_metal[] -= {s_xmin[], s_xmax[], s_ymin[], s_ymax[], s_ztop[], s_zbot[]};")
+
     # Tag Port surfaces FIRST (attr 100 + port_index), then tag Absorbing / PEC outer walls.
     port_attr_names: list[str] = []
-    bottom_is_pec = stack.get("bottom_boundary") == "perfect_electric_conductor"
     abs_attr = 200
     pec_bot_attr = 201
-    if use_waveports:
+    if use_waveports and not use_local_waveports:
         geo.append("Physical Surface(101) = {s_xmin[]};")
         geo.append("Physical Surface(102) = {s_xmax[]};")
         if bottom_is_pec:
@@ -684,6 +953,25 @@ def build_gmsh_and_palace(
             geo.append(f"Physical Surface({pec_bot_attr}) = {{s_zbot[]}};")
         else:
             geo.append(f"Physical Surface({abs_attr}) = {{s_ymin[], s_ymax[], s_ztop[], s_zbot[]}};")
+    elif use_waveports and use_local_waveports:
+        for pidx, _, (px0, px1, py0, py1, pz0, pz1) in local_wp_surfs:
+            pattr = 100 + pidx
+            t = max(eps_tol, 1e-4)
+            geo.append(
+                f"s_port_{pidx}[] = Surface In BoundingBox {{"
+                f"{px0 - t:.6g}, {py0 - t:.6g}, {pz0 - t:.6g}, "
+                f"{px1 + t:.6g}, {py1 + t:.6g}, {pz1 + t:.6g}}};"
+            )
+            geo.append(f"s_port_ex_{pidx}[] = s_port_{pidx}[]; s_port_ex_{pidx}[] -= {{s_ext[]}}; s_port_{pidx}[] -= {{s_port_ex_{pidx}[]}};")
+            geo.append(f"Physical Surface({pattr}) = {{s_port_{pidx}[]}};")
+            port_attr_names.append(f"s_port_{pidx}[]")
+            geo.append(f"s_xmin[] -= {{s_port_{pidx}[]}};")
+            geo.append(f"s_xmax[] -= {{s_port_{pidx}[]}};")
+        if bottom_is_pec:
+            geo.append(f"Physical Surface({abs_attr}) = {{s_xmin[], s_xmax[], s_ymin[], s_ymax[], s_ztop[]}};")
+            geo.append(f"Physical Surface({pec_bot_attr}) = {{s_zbot[]}};")
+        else:
+            geo.append(f"Physical Surface({abs_attr}) = {{s_xmin[], s_xmax[], s_ymin[], s_ymax[], s_ztop[], s_zbot[]}};")
     else:
         for pidx, _, _, _, (px0, px1, py0, py1, pz0, pz1) in port_surfs:
             pattr = 100 + pidx
@@ -693,6 +981,7 @@ def build_gmsh_and_palace(
                 f"{px0 - t:.6g}, {py0 - t:.6g}, {pz0 - t:.6g}, "
                 f"{px1 + t:.6g}, {py1 + t:.6g}, {pz1 + t:.6g}}};"
             )
+            geo.append(f"s_port_{pidx}[] -= {{s_all_3d_metal[]}};")
             geo.append(f"Physical Surface({pattr}) = {{s_port_{pidx}[]}};")
             port_attr_names.append(f"s_port_{pidx}[]")
 
@@ -717,44 +1006,69 @@ def build_gmsh_and_palace(
         shapes_on = [s for s in scene["conductors"] if s["layer"] == lname]
         if not shapes_on:
             continue
+        if bottom_is_pec and abs(layer_z_sheet(lname) - z_bot_dom) < eps_tol:
+            continue
         cattr = 300 + li
-        z_sheet = layer_z_sheet(lname)
         geo.append(f"s_cond_{li}[] = {{}};")
-        on_slab_iface = any(abs(z_sheet - zi) < 2.0 * eps_tol for zi in slab_interfaces)
-        qboxes = layer_query_boxes.get(lname, [])
-        if not on_slab_iface:
-            # Strictly interior dielectric elevation: every horizontal surface at z_sheet belongs to this layer!
-            if not (bottom_is_pec and abs(z_sheet - z_bot_dom) < eps_tol):
+        if is_layer_extruded_3d(lname):
+            if is_solid_3d:
+                # Solid volumetric metal is already tagged via Physical Volume(50 + li) with Materials.Conductivity!
+                # Refine surface points on the solid metal boundary so skin depth is resolved cleanly.
+                geo.append(f"s_sm_{li}[] = Abs(Boundary{{ Volume{{v_m_{li}[]}}; }});")
+                geo.append(f"Characteristic Length {{ PointsOf{{ Surface{{s_sm_{li}[]}}; }} }} = {min(lc_fine, 2.2 * mesh_scale):.6g};")
+                continue
+            # Exact topological intersection: (all 3D metal cavity walls) ∩ (layer z-range bbox)!
+            # Zero dielectric-interface contamination even on arbitrary diagonals, U-shapes & holes!
+            zb_l, zt_l = layer_z_range(lname)
+            geo.append(
+                f"s_cand_{li}[] = Surface In BoundingBox {{"
+                f"{bx0 - eps_tol:.6g}, {by0 - eps_tol:.6g}, {zb_l - eps_tol:.6g}, "
+                f"{bx1 + eps_tol:.6g}, {by1 + eps_tol:.6g}, {zt_l + eps_tol:.6g}}};"
+            )
+            geo.append(f"s_non_{li}[] = s_all_3d_metal[];")
+            geo.append(f"s_non_{li}[] -= {{s_cand_{li}[]}};")
+            geo.append(f"s_cond_{li}[] = s_all_3d_metal[];")
+            geo.append(f"s_cond_{li}[] -= {{s_non_{li}[]}};")
+        else:
+            z_sheet = layer_z_sheet(lname)
+            on_slab_iface = any(abs(z_sheet - zi) < 2.0 * eps_tol for zi in slab_interfaces)
+            qboxes = layer_query_boxes.get(lname, [])
+            if not on_slab_iface:
                 geo.append(
                     f"s_cond_{li}[] = Surface In BoundingBox {{"
                     f"{bx0 - eps_tol:.6g}, {by0 - eps_tol:.6g}, {z_sheet - eps_tol:.6g}, "
                     f"{bx1 + eps_tol:.6g}, {by1 + eps_tol:.6g}, {z_sheet + eps_tol:.6g}}};"
                 )
-        else:
-            for si, (sx0, sx1, sy0, sy1) in enumerate(qboxes):
-                if bottom_is_pec and abs(z_sheet - z_bot_dom) < eps_tol:
-                    continue
-                geo.append(
-                    f"s_c_{li}_{si}[] = Surface In BoundingBox {{"
-                    f"{sx0 - eps_tol:.6g}, {sy0 - eps_tol:.6g}, {z_sheet - eps_tol:.6g}, "
-                    f"{sx1 + eps_tol:.6g}, {sy1 + eps_tol:.6g}, {z_sheet + eps_tol:.6g}}};"
-                )
-                geo.append(f"s_cond_{li}[] += {{s_c_{li}_{si}[]}};")
-        # Exclude any interior polygon holes (e.g. GND plane via antipads) from conductor surface set!
-        for si, sh in enumerate(shapes_on):
-            for hi, hole in enumerate(sh["polygon"].get("holes", [])):
-                if len(hole) < 3:
-                    continue
-                hx0 = min(p["x"] for p in hole) * nm_to_u
-                hx1 = max(p["x"] for p in hole) * nm_to_u
-                hy0 = min(p["y"] for p in hole) * nm_to_u
-                hy1 = max(p["y"] for p in hole) * nm_to_u
-                geo.append(
-                    f"s_hole_{li}_{si}_{hi}[] = Surface In BoundingBox {{"
-                    f"{hx0 - eps_tol:.6g}, {hy0 - eps_tol:.6g}, {z_sheet - eps_tol:.6g}, "
-                    f"{hx1 + eps_tol:.6g}, {hy1 + eps_tol:.6g}, {z_sheet + eps_tol:.6g}}};"
-                )
-                geo.append(f"s_cond_{li}[] -= {{s_hole_{li}_{si}_{hi}[]}};")
+            else:
+                for si, (sx0, sx1, sy0, sy1) in enumerate(qboxes):
+                    geo.append(
+                        f"s_c_{li}_{si}[] = Surface In BoundingBox {{"
+                        f"{sx0 - eps_tol:.6g}, {sy0 - eps_tol:.6g}, {z_sheet - eps_tol:.6g}, "
+                        f"{sx1 + eps_tol:.6g}, {sy1 + eps_tol:.6g}, {z_sheet + eps_tol:.6g}}};"
+                    )
+                    geo.append(f"s_cond_{li}[] += {{s_c_{li}_{si}[]}};")
+            for si, sh in enumerate(shapes_on):
+                for hi, hole in enumerate(sh["polygon"].get("holes", [])):
+                    if len(hole) < 3:
+                        continue
+                    hx0 = min(p["x"] for p in hole) * nm_to_u
+                    hx1 = max(p["x"] for p in hole) * nm_to_u
+                    hy0 = min(p["y"] for p in hole) * nm_to_u
+                    hy1 = max(p["y"] for p in hole) * nm_to_u
+                    geo.append(
+                        f"s_hole_{li}_{si}_{hi}[] = Surface In BoundingBox {{"
+                        f"{hx0 - eps_tol:.6g}, {hy0 - eps_tol:.6g}, {z_sheet - eps_tol:.6g}, "
+                        f"{hx1 + eps_tol:.6g}, {hy1 + eps_tol:.6g}, {z_sheet + eps_tol:.6g}}};"
+                    )
+                    geo.append(f"s_cond_{li}[] -= {{s_hole_{li}_{si}_{hi}[]}};")
+            if on_slab_iface:
+                # Keep ONLY conformal faces actually belonging to dielectric volume boundaries
+                # (drops any unmerged duplicate planar surface from OpenCASCADE BooleanFragments).
+                geo.append(f"s_orph_{li}[] = s_cond_{li}[];")
+                geo.append(f"s_orph_{li}[] -= {{s_vol_bdy[]}};")
+                geo.append(f"s_cond_{li}[] -= {{s_orph_{li}[]}};")
+            geo.append(f"s_cond_{li}[] -= {{s_all_3d_metal[]}};")
+
         for prev_name in assigned_surf_lists:
             geo.append(f"s_cond_{li}[] -= {{{prev_name}}};")
         geo.append(f"If (#s_cond_{li}[] > 0)")
@@ -768,20 +1082,14 @@ def build_gmsh_and_palace(
     via_attr = 400
     if via_surfs:
         geo.append("s_vias[] = {};")
-        for vi, via in enumerate(scene.get("vias", [])):
-            cx = via["center_nm"]["x"] * nm_to_u
-            cy = via["center_nm"]["y"] * nm_to_u
-            r = max(via["radius_nm"] * nm_to_u, lc_fine * 0.25)
-            hs = 0.5 * (0.5 * math.pi * r) + eps_tol
-            z0 = layer_z_sheet(via["lower_layer"])
-            z1 = layer_z_sheet(via["upper_layer"])
-            zlo, zhi = min(z0, z1), max(z0, z1)
+        for vi, (vx0, vx1, vy0, vy1, vz0, vz1) in enumerate(via_seg_boxes):
             geo.append(
                 f"s_v_{vi}[] = Surface In BoundingBox {{"
-                f"{cx - hs:.6g}, {cy - hs:.6g}, {zlo - eps_tol:.6g}, "
-                f"{cx + hs:.6g}, {cy + hs:.6g}, {zhi + eps_tol:.6g}}};"
+                f"{vx0 - eps_tol:.6g}, {vy0 - eps_tol:.6g}, {vz0 - eps_tol:.6g}, "
+                f"{vx1 + eps_tol:.6g}, {vy1 + eps_tol:.6g}, {vz1 + eps_tol:.6g}}};"
             )
             geo.append(f"s_vias[] += {{s_v_{vi}[]}};")
+        geo.append("s_vias[] -= {s_all_3d_metal[]};")
         for prev_name in assigned_surf_lists:
             geo.append(f"s_vias[] -= {{{prev_name}}};")
         geo.append("If (#s_vias[] > 0)")
@@ -799,11 +1107,102 @@ def build_gmsh_and_palace(
                 f"{x1_ + eps_tol:.6g}, {y1_ + eps_tol:.6g}, {z1_ + eps_tol:.6g}}};"
             )
             geo.append(f"s_bw[] += {{s_bw_{bi}[]}};")
+        geo.append("s_bw[] -= {s_all_3d_metal[]};")
         for prev_name in assigned_surf_lists:
             geo.append(f"s_bw[] -= {{{prev_name}}};")
         geo.append("If (#s_bw[] > 0)")
         geo.append(f"  Physical Surface({bw_attr}) = {{s_bw[]}};")
         geo.append("EndIf")
+
+    if is_ic:
+        # Graded active-region Box field ensures the z=0 Si/SiO2 interface beneath Metal1
+        # (1.04 um gap) and upper dielectric above TopMetal2 receive isotropic mesh nodes
+        # instead of stretched 85 um pancake tetrahedra (prevents Dirichlet capacitance inflation!).
+        v_in = min(max(lc_fine * 2.1, 8.5 * mesh_scale), max(span * 0.12, 4.5))
+        geo.append("Field[1] = Box;")
+        geo.append(f"Field[1].VIn = {v_in:.6g};")
+        geo.append(f"Field[1].VOut = {lc_coarse:.6g};")
+        geo.append(f"Field[1].XMin = {x_min - 16.0:.6g}; Field[1].XMax = {x_max + 16.0:.6g};")
+        geo.append(f"Field[1].YMin = {y_min - 16.0:.6g}; Field[1].YMax = {y_max + 16.0:.6g};")
+        geo.append(f"Field[1].ZMin = -18.0; Field[1].ZMax = {max_cond_z + 14.0:.6g};")
+        geo.append(f"Field[1].Thickness = {max(span * 0.85, 140.0):.6g};")
+        field_ids = [1]
+        # Add tight local refinement boxes ONLY around low-elevation plates (e.g. Metal1 at z=1.04 um
+        # above Si) or stacked MIM plates (dz < 1.2 um) so thin vertical gaps are never spanned by
+        # 10:1 flat pancake tetrahedra (eliminating +13% Dirichlet capacitance over-estimation!).
+        thin_boxes: list[tuple[float, float, float, float, float, float, float]] = []
+        for lname, qboxes in layer_query_boxes.items():
+            if len(qboxes) > 6:
+                continue  # skip dense PGS finger arrays
+            zb_l, zt_l = layer_z_range(lname)
+            if 0.0 < zb_l < 2.5:
+                for (qx0, qx1, qy0, qy1) in qboxes:
+                    thin_boxes.append((qx0 - 4.0, qx1 + 4.0, qy0 - 4.0, qy1 + 4.0, -2.0, zt_l + 3.0, min(2.4 * mesh_scale, 3.2)))
+            elif cond_map[lname].get("role") == "mim_plate":
+                for (qx0, qx1, qy0, qy1) in qboxes:
+                    thin_boxes.append((qx0 - 4.0, qx1 + 4.0, qy0 - 4.0, qy1 + 4.0, zb_l - 2.0, zt_l + 2.5, min(2.0 * mesh_scale, 2.8)))
+        for bi, (tx0, tx1, ty0, ty1, tz0, tz1, tv_in) in enumerate(thin_boxes, start=2):
+            geo.append(f"Field[{bi}] = Box;")
+            geo.append(f"Field[{bi}].VIn = {tv_in:.6g};")
+            geo.append(f"Field[{bi}].VOut = {lc_coarse:.6g};")
+            geo.append(f"Field[{bi}].XMin = {tx0:.6g}; Field[{bi}].XMax = {tx1:.6g};")
+            geo.append(f"Field[{bi}].YMin = {ty0:.6g}; Field[{bi}].YMax = {ty1:.6g};")
+            geo.append(f"Field[{bi}].ZMin = {tz0:.6g}; Field[{bi}].ZMax = {tz1:.6g};")
+            geo.append(f"Field[{bi}].Thickness = 18.0;")
+            field_ids.append(bi)
+        if len(field_ids) == 1:
+            geo.append("Background Field = 1;")
+        else:
+            fmin_id = field_ids[-1] + 1
+            geo.append(f"Field[{fmin_id}] = Min;")
+            geo.append(f"Field[{fmin_id}].FieldsList = {{{', '.join(map(str, field_ids))}}};")
+            geo.append(f"Background Field = {fmin_id};")
+    elif use_waveports and not use_local_waveports:
+        # Refine substrate & signal trace corridor tightly on WavePort microstrips so 2D port
+        # eigenmode k_n and 3D propagation match exact Maxwell (< 0.2% eps_eff, |S11| < -45 dB).
+        sig_boxes = [
+            qb
+            for lname, qbs in layer_query_boxes.items()
+            if cond_map[lname].get("role") != "plane"
+            for qb in qbs
+        ]
+        if sig_boxes:
+            sx0 = min(b[0] for b in sig_boxes)
+            sx1 = max(b[1] for b in sig_boxes)
+            sy0 = min(b[2] for b in sig_boxes) - max(min_port_w * 0.8, 0.35)
+            sy1 = max(b[3] for b in sig_boxes) + max(min_port_w * 0.8, 0.35)
+            v_strip = min(0.095 * mesh_scale, min_port_w * 0.22)
+            geo.append("Field[1] = Box;")
+            geo.append(f"Field[1].VIn = {v_strip:.6g};")
+            geo.append(f"Field[1].VOut = {lc_coarse:.6g};")
+            geo.append(f"Field[1].XMin = {sx0 - 0.1:.6g}; Field[1].XMax = {sx1 + 0.1:.6g};")
+            geo.append(f"Field[1].YMin = {sy0:.6g}; Field[1].YMax = {sy1:.6g};")
+            geo.append(f"Field[1].ZMin = {z_bot_dom - 0.05:.6g}; Field[1].ZMax = {max_cond_z + 0.35:.6g};")
+            geo.append("Field[1].Thickness = 1.2;")
+            geo.append("Background Field = 1;")
+    elif not is_ic and metal_mode in ("3d", "3d-solid"):
+        # Refine active signal/resonator substrate corridor on 3D PCB circuits (coupled BPF,
+        # branch-line coupler, GCPW, via transitions) so substrate capacitance & coupling converge!
+        sig_boxes = [
+            qb
+            for lname, qbs in layer_query_boxes.items()
+            if cond_map[lname].get("role") != "plane"
+            for qb in qbs
+        ]
+        if sig_boxes:
+            sx0 = min(b[0] for b in sig_boxes) - 0.35
+            sx1 = max(b[1] for b in sig_boxes) + 0.35
+            sy0 = min(b[2] for b in sig_boxes) - 0.35
+            sy1 = max(b[3] for b in sig_boxes) + 0.35
+            v_strip = min(0.145 * mesh_scale, max(min_port_w * 0.30, 0.10))
+            geo.append("Field[1] = Box;")
+            geo.append(f"Field[1].VIn = {v_strip:.6g};")
+            geo.append(f"Field[1].VOut = {lc_coarse:.6g};")
+            geo.append(f"Field[1].XMin = {sx0:.6g}; Field[1].XMax = {sx1:.6g};")
+            geo.append(f"Field[1].YMin = {sy0:.6g}; Field[1].YMax = {sy1:.6g};")
+            geo.append(f"Field[1].ZMin = {z_bot_dom - 0.05:.6g}; Field[1].ZMax = {max_cond_z + 0.30:.6g};")
+            geo.append("Field[1].Thickness = 1.5;")
+            geo.append("Background Field = 1;")
 
     geo_path = work_dir / "scene.geo"
     msh_path = work_dir / "scene.msh"
@@ -835,13 +1234,6 @@ def build_gmsh_and_palace(
             mat["Conductivity"] = slab["sigma"]
         materials.append(mat)
 
-    boundaries: dict = {
-        "Absorbing": {"Attributes": [abs_attr], "Order": 1},
-    }
-    pec_attrs: list[int] = []
-    if bottom_is_pec and pec_bot_attr in present_surfs:
-        pec_attrs.append(pec_bot_attr)
-
     def effective_rough_sigma(cl: dict, freq_hz: float) -> float:
         sigma = float(cl["sigma_s_per_m"])
         rm = cl.get("roughness") or {"kind": "smooth"}
@@ -864,14 +1256,47 @@ def build_gmsh_and_palace(
                 k_r = 1.0 + (2.0 / math.pi) * math.atan(1.4 * (rq / delta) ** 2)
         return sigma / (k_r * k_r)
 
+    for mattr, cl, _, _ in solid_metal_layers:
+        if mattr in present_surfs:
+            materials.append({
+                "Attributes": [mattr],
+                "Permittivity": 1.0,
+                "Permeability": 1.0,
+                "Conductivity": effective_rough_sigma(cl, f_mid_hz),
+            })
+
+    boundaries: dict = {
+        "Absorbing": {"Attributes": [abs_attr], "Order": 1},
+    }
+    pec_attrs: list[int] = []
+    if bottom_is_pec and pec_bot_attr in present_surfs:
+        pec_attrs.append(pec_bot_attr)
+
     conductivities = []
     for cattr, cl in cond_layers_present:
         if cattr in present_surfs:
+            t_u = float(cl["thickness_nm"]) * nm_to_u
+            if is_layer_extruded_3d(cl["name"]) and not is_solid_3d and is_ic:
+                # For 3D hollow cavities, Palace applies coth(gamma*h/2) independently on all 4
+                # walls (perimeter 2*(w+t)); hydraulic thickness h_eff = 2*A/P = w*t/(w+t) preserves
+                # exact solid DC conductance sigma*w*t AND exact HF skin resistance Rs*L/(2*(w+t))!
+                ws = []
+                for sh in scene["conductors"]:
+                    if sh["layer"] != cl["name"]:
+                        continue
+                    pts = sh["polygon"]["outer"]
+                    if len(pts) == 4:
+                        e0 = math.hypot((pts[1]["x"] - pts[0]["x"]) * nm_to_u, (pts[1]["y"] - pts[0]["y"]) * nm_to_u)
+                        e1 = math.hypot((pts[2]["x"] - pts[1]["x"]) * nm_to_u, (pts[2]["y"] - pts[1]["y"]) * nm_to_u)
+                        ws.append(min(e0, e1))
+                if ws:
+                    w_med = sorted(ws)[len(ws) // 2]
+                    t_u = (w_med * t_u) / (w_med + t_u)
             conductivities.append({
                 "Attributes": [cattr],
                 "Conductivity": effective_rough_sigma(cl, f_mid_hz),
                 # Palace Boundaries.Conductivity.Thickness is specified in mesh units (L0 meters).
-                "Thickness": float(cl["thickness_nm"]) * nm_to_u,
+                "Thickness": t_u,
             })
     if via_attr in present_surfs:
         # Model IC vias with finite tungsten conductivity (or copper for PCB) so DC/RF resistance matches!
@@ -897,11 +1322,21 @@ def build_gmsh_and_palace(
     if conductivities:
         boundaries["Conductivity"] = conductivities
 
-    if use_waveports:
+    if use_waveports and not use_local_waveports:
+        p_xmin = next(p for p in scene["ports"] if abs(p["positive"]["center_nm"]["x"] * nm_to_u - x_min) <= 1.0e-3 * span)
+        p_xmax = next(p for p in scene["ports"] if abs(p["positive"]["center_nm"]["x"] * nm_to_u - x_max) <= 1.0e-3 * span)
         boundaries["WavePort"] = [
-            {"Index": 1, "Attributes": [101], "Mode": 1, "Excitation": 1},
-            {"Index": 2, "Attributes": [102], "Mode": 1, "Excitation": 2},
+            {"Index": int(p_xmin["index"]), "Attributes": [101], "Mode": 1, "Excitation": int(p_xmin["index"])},
+            {"Index": int(p_xmax["index"]), "Attributes": [102], "Mode": 1, "Excitation": int(p_xmax["index"])},
         ]
+    elif use_waveports and use_local_waveports:
+        wave_ports = []
+        for pidx, _, _ in sorted(local_wp_surfs, key=lambda x: x[0]):
+            pattr = 100 + pidx
+            if pattr not in present_surfs:
+                raise RuntimeError(f"WavePort {pidx} (surface attr {pattr}) disappeared during Gmsh fragmenting!")
+            wave_ports.append({"Index": pidx, "Attributes": [pattr], "Mode": 1, "Excitation": pidx})
+        boundaries["WavePort"] = wave_ports
     else:
         lumped_ports = []
         for pidx, _, direction, z0_ohm, _ in port_surfs:
@@ -1039,6 +1474,7 @@ def run_palace_referee(
     np_ranks: int = 4,
     mesh_scale: float = 1.0,
     order: int = 1,
+    metal_mode: str = "3d",
 ) -> dict:
     scene = json.loads(scene_path.read_text())
     n_ports = len(scene["ports"])
@@ -1048,7 +1484,14 @@ def run_palace_referee(
         work_dir = Path(tmp)
         t_mesh_0 = time.perf_counter()
         msh_path, cfg_path = build_gmsh_and_palace(
-            scene, work_dir, f_start_ghz, f_stop_ghz, n_samples, mesh_scale=mesh_scale, order=order
+            scene,
+            work_dir,
+            f_start_ghz,
+            f_stop_ghz,
+            n_samples,
+            mesh_scale=mesh_scale,
+            order=order,
+            metal_mode=metal_mode,
         )
         mesh_s = time.perf_counter() - t_mesh_0
 
@@ -1075,6 +1518,7 @@ def run_palace_referee(
     return {
         "scene": scene["name"],
         "referee": "aws-palace",
+        "metal_mode": metal_mode,
         "np": np_ranks,
         "order": order,
         "num_ports": n_ports,
@@ -1099,11 +1543,19 @@ def main() -> int:
     ap.add_argument("--np", type=int, default=4, help="MPI ranks for Palace")
     ap.add_argument("--mesh-scale", type=float, default=1.0)
     ap.add_argument("--order", type=int, default=2, help="FEM basis order (1 or 2)")
+    ap.add_argument("--metal-mode", choices=("3d", "3d-solid", "sheet"), default="3d", help="3D extruded cavity, 3D solid volumetric metal, or 2D sheet")
     args = ap.parse_args()
 
     receipt = run_palace_referee(
-        args.scene, args.out, args.f_start_ghz, args.f_stop_ghz,
-        args.n_samples, np_ranks=args.np, mesh_scale=args.mesh_scale, order=args.order,
+        args.scene,
+        args.out,
+        args.f_start_ghz,
+        args.f_stop_ghz,
+        args.n_samples,
+        np_ranks=args.np,
+        mesh_scale=args.mesh_scale,
+        order=args.order,
+        metal_mode=args.metal_mode,
     )
     print(json.dumps(receipt, indent=2))
     return 0

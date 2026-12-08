@@ -1,0 +1,181 @@
+{
+  "schema": "rustemx.ports.v1",
+  "ports": [
+    {
+      "name": "P_L0_P_TX",
+      "kind": "edge",
+      "z0_ohm": 50.0,
+      "positive": {
+        "mode": "kicad_pad",
+        "footprint": "J1",
+        "pad": "1",
+        "direction_deg": 180.0
+      }
+    },
+    {
+      "name": "P_L0_P_RX",
+      "kind": "edge",
+      "z0_ohm": 50.0,
+      "positive": {
+        "mode": "kicad_pad",
+        "footprint": "J9",
+        "pad": "1",
+        "direction_deg": 0.0
+      }
+    },
+    {
+      "name": "P_L0_N_TX",
+      "kind": "edge",
+      "z0_ohm": 50.0,
+      "positive": {
+        "mode": "kicad_pad",
+        "footprint": "J2",
+        "pad": "1",
+        "direction_deg": 180.0
+      }
+    },
+    {
+      "name": "P_L0_N_RX",
+      "kind": "edge",
+      "z0_ohm": 50.0,
+      "positive": {
+        "mode": "kicad_pad",
+        "footprint": "J10",
+        "pad": "1",
+        "direction_deg": 0.0
+      }
+    },
+    {
+      "name": "P_L1_P_TX",
+      "kind": "edge",
+      "z0_ohm": 50.0,
+      "positive": {
+        "mode": "kicad_pad",
+        "footprint": "J3",
+        "pad": "1",
+        "direction_deg": 180.0
+      }
+    },
+    {
+      "name": "P_L1_P_RX",
+      "kind": "edge",
+      "z0_ohm": 50.0,
+      "positive": {
+        "mode": "kicad_pad",
+        "footprint": "J11",
+        "pad": "1",
+        "direction_deg": 0.0
+      }
+    },
+    {
+      "name": "P_L1_N_TX",
+      "kind": "edge",
+      "z0_ohm": 50.0,
+      "positive": {
+        "mode": "kicad_pad",
+        "footprint": "J4",
+        "pad": "1",
+        "direction_deg": 180.0
+      }
+    },
+    {
+      "name": "P_L1_N_RX",
+      "kind": "edge",
+      "z0_ohm": 50.0,
+      "positive": {
+        "mode": "kicad_pad",
+        "footprint": "J12",
+        "pad": "1",
+        "direction_deg": 0.0
+      }
+    },
+    {
+      "name": "P_L2_P_TX",
+      "kind": "edge",
+      "z0_ohm": 50.0,
+      "positive": {
+        "mode": "kicad_pad",
+        "footprint": "J5",
+        "pad": "1",
+        "direction_deg": 180.0
+      }
+    },
+    {
+      "name": "P_L2_P_RX",
+      "kind": "edge",
+      "z0_ohm": 50.0,
+      "positive": {
+        "mode": "kicad_pad",
+        "footprint": "J13",
+        "pad": "1",
+        "direction_deg": 0.0
+      }
+    },
+    {
+      "name": "P_L2_N_TX",
+      "kind": "edge",
+      "z0_ohm": 50.0,
+      "positive": {
+        "mode": "kicad_pad",
+        "footprint": "J6",
+        "pad": "1",
+        "direction_deg": 180.0
+      }
+    },
+    {
+      "name": "P_L2_N_RX",
+      "kind": "edge",
+      "z0_ohm": 50.0,
+      "positive": {
+        "mode": "kicad_pad",
+        "footprint": "J14",
+        "pad": "1",
+        "direction_deg": 0.0
+      }
+    },
+    {
+      "name": "P_L3_P_TX",
+      "kind": "edge",
+      "z0_ohm": 50.0,
+      "positive": {
+        "mode": "kicad_pad",
+        "footprint": "J7",
+        "pad": "1",
+        "direction_deg": 180.0
+      }
+    },
+    {
+      "name": "P_L3_P_RX",
+      "kind": "edge",
+      "z0_ohm": 50.0,
+      "positive": {
+        "mode": "kicad_pad",
+        "footprint": "J15",
+        "pad": "1",
+        "direction_deg": 0.0
+      }
+    },
+    {
+      "name": "P_L3_N_TX",
+      "kind": "edge",
+      "z0_ohm": 50.0,
+      "positive": {
+        "mode": "kicad_pad",
+        "footprint": "J8",
+        "pad": "1",
+        "direction_deg": 180.0
+      }
+    },
+    {
+      "name": "P_L3_N_RX",
+      "kind": "edge",
+      "z0_ohm": 50.0,
+      "positive": {
+        "mode": "kicad_pad",
+        "footprint": "J16",
+        "pad": "1",
+        "direction_deg": 0.0
+      }
+    }
+  ]
+}
