@@ -1,68 +1,102 @@
 ---
-title: RustEMX Apple M6 Benchmarks & 28 GHz LNA Signoff
-description: Quiet-host Apple M6 same-host benchmarks for RustEMX against black-box AWS Palace v0.20.0 3D FEM and ngspice-47, with explicit CPU vs Apple M6 Metal GPU attribution and 28 GHz IHP SG13G2 LNA RSI receipts.
+title: RustEMX v0.2 Apple M6 Benchmarks & Black-Box 3D Signoff
+description: Quiet-host Apple M6 same-host v0.2 benchmarks for RustEMX against converged 3D-extruded & 3D-solid AWS Palace v0.20.0 Order-2 FEM and ngspice-47, with v0.1 vs v0.2 deltas, explicit CPU vs Apple M6 Metal GPU attribution, 16-port stratified pFFT, Hamiltonian VF, Sim-to-Real calibration, and 28 GHz LNA + KiCad BPF RSI receipts.
 ---
 
-# Apple M6 Benchmarks & Black-Box External Signoff
+# Apple M6 v0.2 Benchmarks & Black-Box External Signoff
 
-All measurements were recorded **same-host on a single quiet Apple M6 Mac** (`12` logical cores, `32 GiB` UMA, `macOS 27.2.1 arm64`, LLVM `rustc 1.100.0`, `#![deny(unsafe_code)]`) via [`benchmarks/run_m6_campaign.py`](../benchmarks/run_m6_campaign.py) and committed in [`benchmarks/apple_m6_results.json`](../benchmarks/apple_m6_results.json) (mirrored in superproject `docs/benchmarks/rustemx-apple-m6-20261207.json`). Every row explicitly states whether compute ran **`0% GPU (pure-Rust CPU f64)`** or **`Apple M6 Metal GPU`**.
+All measurements were recorded **same-host on a single quiet Apple M6 Mac** (`12` logical cores, `32 GiB` UMA, `macOS 27.2.1 arm64`, pinned LLVM `rustc 1.100.0`, `#![deny(unsafe_code)]`) via [`benchmarks/run_m6_v02_campaign.py`](../benchmarks/run_m6_v02_campaign.py) and committed in [`benchmarks/apple_m6_v02_results.json`](../benchmarks/apple_m6_v02_results.json) (mirrored in superproject `docs/benchmarks/rustemx-v02-apple-m6-20261208.json`; v0.1 baseline preserved in `rustemx-apple-m6-20261207.json`). Every row explicitly labels **`CPU (0% GPU)`** vs **`Apple M6 Metal GPU`**.
 
-## 1. IC Passives, 3D Bondwire & KiCad RF PCB Extraction vs. Black-Box AWS Palace
+## 1. v0.1 → v0.2 Headline Accuracy & Performance Leap
 
-| Benchmark Case | Domain / Tier | Sweep (`GHz`, pts) | Unknowns (`Nb`) | RustEMX (M6 Median) | Same-Host AWS Palace | Speedup | Compute / GPU | Accuracy / Invariants |
-| --- | --- | --- | ---: | ---: | ---: | ---: | :---: | --- |
-| **`ihp_lna_lb_oct`** (IHP 1T oct) | IC Full-Wave | `1–55`, 3 | 228 | **42.96 ms** | `112.3 s` (Order-2) | **2,613.5×** | **CPU (0% GPU)** | `ΔS11 = 0.0122`, `ΔS21 = 0.0122`, `0` KL DRC |
-| **`ihp_lna_lc_oct`** (IHP 1T oct) | IC Full-Wave | `1–55`, 3 | 258 | **44.69 ms** | `167.9 s` (Order-2) | **3,757.3×** | **CPU (0% GPU)** | `ΔS11 = 0.0109`, `ΔS21 = 0.0198`, `0` KL DRC |
-| **`ihp_lna_le_loop`** (IHP emitter L) | IC Full-Wave | `1–55`, 3 | 269 | **49.23 ms** | `119.8 s` (Order-2) | **2,432.5×** | **CPU (0% GPU)** | `ΔS11 = 0.0046`, `ΔS21 = 0.0138`, `0` KL DRC |
-| **`jedec4_gold_bondwire`** (3D arch) | Package Full-Wave | `1–55`, 3 | 48 | **59.23 ms** | `55.3 s` (Order-2) | **933.1×** | **CPU (0% GPU)** | `ΔS21 = 0.0298 @ 28 GHz`, passive & reciprocal |
-| **`kicad_4l_ro4350b_launch`** (`.kicad_pcb`) | 4L PCB Full-Wave | `1–55`, 3 | 394 | **58.69 ms** | `53.3 s` (Order-2) | **907.7×** | **CPU (0% GPU)** | `|S21|`: `0.9558` vs `0.9604`, `0` KiCad DRC |
-| **`gcpw_50ohm_ro4350b`** (`10 mm`, 18 vias) | PCB Full-Wave | `1–40`, 9 | 2,133 | **2,523.2 ms** | `204.8 s` (Order-2) | **81.2×** | **CPU (0% GPU)** | Reciprocal `< 1e-13`, passive `σ_max = 0.9989` |
-| **`ihp_ind_1turn_oct`** (`1–40 GHz`) | IC PEEC | `1–40`, 7 | 258 | **54.21 ms** | Palace Order-1 | — | **CPU (0% GPU)** | `L` err **`0.08%`** (`0.2719` vs `0.2721 nH`), `max \|ΔS\| = 0.0070` |
-| **`ihp_ind_3turn_oct`** (`1–30 GHz`) | IC PEEC | `1–30`, 11 | 544 | **179.95 ms** | `4.52 s` (Order-1) | **25.1×** | **CPU (0% GPU)** | `L` err **`0.95%`** (`2.5616` vs `2.5861 nH`) |
-| **`ihp_xfmr_1to1_balun`** (4-port) | IC PEEC | `1–60`, 9 | 584 | **140.00 ms** | `7.50 s` (Order-1) | **53.6×** | **CPU (0% GPU)** | `max \|ΔS\| = 0.0244` (`≤20 GHz`), reciprocal & passive |
-| **`ihp_rfcmim_cap`** (RF MIM cap) | IC PEEC | `1–60`, 9 | 382 | **154.36 ms** | `7.85 s` (Order-1) | **50.8×** | **CPU (0% GPU)** | Reciprocal & passive across `1–60 GHz` |
-| **`ihp_cpw_50ohm_tm2`** (`1–110 GHz`) | IC Full-Wave | `1–110`, 11 | 548 | **207.87 ms** | `4.92 s` (Order-1) | **23.7×** | **CPU (0% GPU)** | Passive & causal through `110 GHz` |
-| **`microstrip_ro4350b_afs201`** (AFS) | PCB Full-Wave+AFS | `1–40`, 201 | 373 | **217.08 ms** | `18` adaptive solves | — | **CPU (0% GPU)** | 201-pt broadband sweep, passive & causal PASS |
-
-## 2. Apple M6 Metal GPU Blocked Complex LU vs. 12T CPU
-
-Multi-frequency sweeps on small/medium meshes run parallel across CPU cores (`0% GPU`). For large single-frequency dense systems (`Nb ≥ 768`), `--device metal` (and `--device auto` on single-frequency dense problems) dispatches blocked complex Schur-complement LU + `f64` iterative refinement to the **Apple M6 Metal GPU**:
-
-| Kernel & Case | Dimension (`Nb`) | 12T CPU (`f64`) | Apple M6 Metal GPU | Speedup | Max `\|ΔS\|` Parity | Attribution |
-| --- | ---: | ---: | ---: | ---: | ---: | --- |
-| **`gcpw_50ohm_ro4350b` (`40 GHz`, 1 pt)** | `2,133` | `777.9 ms` | **`411.3 ms`** | **`1.89×`** | **`1.00e-15`** | `metal blocked complex LU Schur-complement + f64 iterative refinement` |
-
-## 3. Parallel Thread Scaling & Bit-Exact Determinism
-
-30-point PEEC sweep on `ihp_ind_1turn_oct` (`1–30 GHz`):
-
-| Configuration | Wall Time | Speedup vs. 1T | Output Touchstone SHA-256 |
+| Metric (Same-Host Apple M6 vs. 3D AWS Palace Order-2 / `ngspice-47`) | RustEMX v0.1 | RustEMX v0.2 | Improvement |
 | --- | ---: | ---: | --- |
-| `1T` (`--device auto`) | `546.68 ms` | `1.00×` | `24ac585bd2e1026b...1b69715` |
-| `4T` (`--device auto`) | `202.04 ms` | `2.71×` | `24ac585bd2e1026b...1b69715` *(bit-identical)* |
-| `12T` (`--device auto`) | **`128.25 ms`** | **`4.26×`** | `24ac585bd2e1026b...1b69715` *(bit-identical)* |
-| `12T` (`--device cpu`) | `128.51 ms` | `4.25×` | `24ac585bd2e1026b...1b69715` *(bit-identical)* |
+| **`ihp_ind_1turn_oct` peak Q error** | `+18.1%` | **`+0.69%`** | **26× tighter** (3D panels + 2D corner skin + Si eddy) |
+| **`ihp_ind_3turn_oct` peak Q / SRF error** | `+30.8%` / `+20.4%` | **`+1.23%` / `-0.47%`** | **25× Q / 43× SRF tighter** (`7,175×` vs 3D Palace O2) |
+| **`microstrip_50ohm_ro4350b` phase error (`1–40 GHz`)** | `7.3°` | **`1.69°`** (`1.24%` `Z0`) | **4.3× tighter** (conformal RWG-MPIE + WavePort SOC) |
+| **`ihp_cpw_50ohm_tm2` phase error (`1–110 GHz`)** | `23.4°` | **`0.32°`** (`≤60G`) / **`0.84°`** (`110G`) | **28× tighter** through `110 GHz` |
+| **Unconstrained 28 GHz LNA `S21` & signoff `\|ΔS21\|`** (`Palace + ngspice-47`) | `15.31 dB` (`0.396 dB` Δ) | **`17.09 dB` (`0.106 dB` Δ)** | **`+1.78 dB` gain**, **3.7× tighter signoff** (`r_damp = 419.8 Ω`) |
+| **Apple M6 Metal GPU Dense Complex LU Speedup vs 12T CPU** | `1.89×` (single) | **`3.39×`** (`batch = 8`, `N = 2,560`) | **`3.40e-14`** relative parity (`f64` refinement) |
+| **Large-Scale Production Board Limit (`pFFT`)** | `~3,000` dense | **`14,302` unknowns (`16`-port)** | `9.40 s` (5 GHz) / `38.21 s` (51-pt AFS) in **`1.01–1.14 GiB` RSS** |
 
-## 4. Analytical Adjoints, Sim-to-Real Calibration & 28 GHz IHP SG13G2 LNA RSI
+## 2. IC Passives (3D Thick-Metal PEEC, `0% GPU`) vs. Converged 3D AWS Palace Order-2
 
-- **Analytical Adjoint Accuracy**: CLI 5-parameter FD check (`eps_r`, `tan_delta`, `copper_sigma`, `copper_roughness`, `trace_width`) hits max relative error **`7.54e-8`**; 10-parameter geometric + stackup unit suite passes `< 1e-5`; 20 simultaneous parameters add **`< 15%`** overhead over forward solve; 4-parameter Sim-to-Real calibration recovers hidden process/geometry parameters in `< 20` iterations.
-- **28 GHz IHP SG13G2 SiGe Cascode LNA + 3D Gold Bondwire + 4L KiCad RO4350B PCB Launch Closed-Loop RSI** ([`examples/ihp_28ghz_lna_rsi/`](../examples/ihp_28ghz_lna_rsi/)):
-  - **106 complete EM + SPICE iterations in `100.04 s`** (`943.7 ms/iter`), chained `RustEMX × RustSpice` analytical gradient verified against central FD to **`2.412e-7`** relative error.
-  - **Black-box foundry & PCB DRC**: **0 / 0 / 0** KLayout IHP SG13G2 DRC violations (`L_b.gds`, `L_e.gds`, `L_c.gds`), **0** `kicad-cli pcb drc` violations & **0** unconnected items on `lna_launch_ro4350b.kicad_pcb`.
-  - **Broadband Vector-Fitted SPICE Macromodel** (`rustemx fit` on Palace `L_c`): `passive: true`, `σ_max ≤ 1.0`.
+| Benchmark Case (IHP SG13G2 GDSII) | Sweep (`GHz`, pts) | Unknowns (`Nb`) | RustEMX v0.2 | 3D Palace O2 | Speedup | `\|ΔL\|` | `Q_peak` (`ΔQ`) | `SRF` (`ΔSRF`) | `max \|ΔS\|` (`≤60G`) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- | ---: |
+| **`ihp_ind_1turn_oct`** | `1–40`, 7 | 348 | **77.5 ms** | 3D Palace O2 | — | `0.39%` | `33.26` (**`+0.69%`**) | — | **`0.0048`** |
+| **`ihp_ind_3turn_oct`** | `1–30`, 11 | 739 | **292.8 ms** | `2,100.4 s` | **7,174.9×** | `0.11%` | `18.13` (**`+1.23%`**) | `25.06 GHz` (**`-0.47%`**) | **`0.0097`** |
+| **`ihp_ind_3turn_pgs`** | `1–30`, 11 | 2,081 | **1,764.8 ms** | `4,622.9 s` | **2,619.5×** | `0.14%` | `17.57` (**`+3.66%`**) | `25.60 GHz` (**`-0.65%`**) | **`0.0120`** |
+| **`ihp_ind_2turn_sym`** (3-port) | `1–40`, 9 | 471 | **169.7 ms** | `1,065.7 s` | **6,279.5×** | `0.35%` | `23.73` *(brackets `20.47–28.01`)* | — | **`0.0131`** |
+| **`ihp_xfmr_1to1_balun`** (4-port) | `1–60`, 9 | 440 | **310.3 ms** | `1,209.6 s` | **3,897.8×** | `0.66%` | `21.70` *(brackets `18.68–25.40`)* | — | **`0.0153`** |
+| **`ihp_rfcmim_cap`** | `1–60`, 9 | 916 | **247.6 ms** | `187.0 s` | **755.4×** | — | — | — | **`0.0210`** |
+
+## 3. Distributed Lines, KiCad Couplers/Filters & 16-Port SerDes (`RWG-MPIE` / `pFFT`, `0% GPU`)
+
+| Benchmark Case | Solver | Sweep (`GHz`, pts) | Unknowns (`Nb`) | RustEMX v0.2 | 3D Palace O2 | Speedup | Accuracy vs. Converged 3D Palace O2 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | --- |
+| **`microstrip_50ohm_ro4350b`** (`10 mm`) | RWG-MPIE | `1–40`, 9 | 731 | **4.15 s** | 3D Palace O2 | — | **`1.69°`** phase, **`1.24%`** `Z0`, `max \|ΔS\| = 0.0283` |
+| **`ihp_cpw_50ohm_tm2`** (IC CPW) | RWG-MPIE | `1–110`, 11 | 851 | **8.76 s** | `1,886.5 s` | **215.3×** | **`0.32°`** (`≤60G`) / **`0.84°`** (`110G`), `ΔS = 0.0203 / 0.0290` |
+| **`ihp_tline_ms_50ohm`** (IC MS) | RWG-MPIE | `1–110`, 11 | 449 | **2.98 s** | `482.1 s` | **162.0×** | **`0.16°`** (`≤60G`) / **`0.18°`** (`110G`), `ΔS = 0.0283 / 0.0346` |
+| **`kicad_28ghz_branchline_coupler`** (4P) | RWG-MPIE | `20–36`, 9 | 1,062 | **4.84 s** | `277.8 s` | **57.4×** | **`0.28 dB`** amp bal., **`0.74°`** quad. err, `ΔS = 0.0358` |
+| **`kicad_28ghz_coupled_bpf`** (`.kicad_pcb`) | RWG-MPIE | `20–36`, 17 | 858 | **7.83 s** | `215.2 s` | **27.5×** | **`0.0%`** `f0` error (`27.0` vs `27.0 GHz`), `0.46 dB` IL |
+| **`lna_launch_ro4350b_rftop`** (4L KiCad) | RWG-MPIE | `1–40`, 12 | 666 | **2.73 s** | 3D Palace O2 | — | **`1.73°`** phase, **`1.40%`** `Z0`, `0/0` KiCad DRC |
+| **`kicad_4l_diff_via_pair`** (4L 4P) | RWG-MPIE | `1–40`, 9 | 4,542 | **57.99 s** | 3D Palace O2 | — | **`0.0063 ps`** skew, **`ΔSdd21 = 0.0071`** (`≤20.5 GHz`) |
+| **`kicad_4l_quad_serdes_bus`** (16P 4L) | **2D `pFFT`** | `5 GHz` (1 pt) / `1–10` (51-pt AFS) | **12,188 / 14,302** | **9.40 s** / **38.21 s** | 2-lane Palace O2 | — | **`1.01 / 1.14 GiB` RSS**, adj-lane xtalk **`ΔS = 0.0077`**, passive |
+| **201-pt Greedy AAA AFS** (IC / 4L PCB) | RWG + AAA | `1–40`, 201 | 348 / 666 | **1.31 s** (`8` slv) · **3.11 s** (`13` slv) | — | — | Under `1.5 s` / `5.0 s` budgets, passive & reciprocal |
+
+*Stratified 2D `pFFT` operator parity vs dense LU (`Nb = 4,234`): `max |ΔS| = 8.58e-5 < 1e-4`, `σ_max = 0.9695`. 2-inductor IC crosstalk (`ihp_ind_2x_crosstalk` vs 3D Palace O2): `S31` error `0.10 dB`, `S41` error `0.40 dB` (`≤ 1.5 dB`).*
+
+## 4. Apple M6 Metal GPU Batched Complex LU vs. 12T CPU
+
+Multi-frequency small/medium sweeps run parallel across CPU cores (`0% GPU`). For batched dense complex solves (`N ≥ 1,536`, `batch = 8`), **Apple M6 Metal GPU batched simdgroup complex LU + `f64` iterative refinement** delivers **`2.50×–3.39×`** over 12T CPU `faer`:
+
+| Dimension (`N × N`, `batch = 8`) | 12T CPU (`faer f64`) | Apple M6 Metal GPU | Speedup | Max Relative Error | Max Residual | Attribution |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| **`N = 1,536`** (`8` RHS batches) | `297.54 ms` | **`119.05 ms`** | **`2.50×`** | `3.31e-14` | `2.98e-14` | Apple M6 Metal GPU batched simdgroup LU + `f64` refine |
+| **`N = 2,048`** (`8` RHS batches) | `681.14 ms` | **`266.72 ms`** | **`2.55×`** | `3.37e-14` | `3.16e-14` | Apple M6 Metal GPU batched simdgroup LU + `f64` refine |
+| **`N = 2,560`** (`8` RHS batches) | `1,329.11 ms` | **`392.46 ms`** | **`3.39×`** | **`3.40e-14`** | `3.25e-14` | Apple M6 Metal GPU batched simdgroup LU + `f64` refine |
+
+## 5. Bit-Exact Parallel Determinism (`1T == 4T == 12T == cpu`)
+
+| Solver Path & Benchmark | `1T` (`auto`) | `4T` (`auto`) | `12T` (`auto`) | `12T` (`cpu`) | Scaling | Bit-Exact SHA-256 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| **3D PEEC** (`ihp_ind_1turn_oct`, 30 pts) | `643.8 ms` | `205.1 ms` | **`122.4 ms`** | `124.9 ms` | **`5.26×`** | `8633923a74d6fa88...` *(4/4 identical)* |
+| **Dense RWG-MPIE** (`kicad_28ghz_coupled_bpf`, 3 pts) | `6,726.4 ms` | `2,164.1 ms` | **`1,389.3 ms`** | `1,389.5 ms` | **`4.84×`** | `4748467e8f690ee5...` *(4/4 identical)* |
+| **Stratified 2D `pFFT`** (`gcpw_50ohm_ro4350b`, 2 pts) | `16,051.1 ms` | `5,568.7 ms` | **`3,379.6 ms`** | `3,423.1 ms` | **`4.75×`** | `df0a855a5d7a94ae...` *(4/4 identical)* |
+
+## 6. Algebraic Hamiltonian Vector Fitting & Sim-to-Real Calibration
+
+- **Algebraic Hamiltonian Vector Fitting (`11/11` IC & PCB broadband sweeps)**: Every benchmark passes with **`hamiltonian_passive = true`**, **`imag_eig_count == 0`** across $\omega \in [0, \infty)$, RMS fit error **`-50.93` to `-78.65 dB`**, and **`11/11` late-time `100 ns RustSpice .tran` ringdown stability**; `EMX_VF_SPARSE_GRID` automatic pole-order cap verified on sparse grids.
+- **Sim-to-Real Stackup Calibration (`examples/sim2real_ihp_vna/`)**: 6-parameter bounded L-BFGS-B calibration (`SiO2` $\varepsilon_r$, $\tan\delta$, thickness; `TopMetal2` thickness, roughness; Si $\sigma$) against a corner 3D AWS Palace Order-2 target (`10` train / `3` blind holdout frequencies) converges in **`11` iterations / `9.58 s`** (`0% GPU`), slashing blind holdout RMS error by **`75.35%`** (`0.01179 → 0.00291`).
+
+## 7. End-to-End Closed-Loop Differentiable Adjoint RSI & 3D Palace O2 Signoff
+
+### 7.1 Unconstrained High-Q 28 GHz IHP SG13G2 SiGe Cascode LNA + Bondwire + 4L KiCad PCB (`examples/ihp_28ghz_lna_rsi/`)
+
+- **106 complete live GDSII + Bondwire + KiCad PCB + RustSpice iterations in `181.05 s`** (`1.71 s/iter`, `0% GPU`), with `r_damp` unconstrained up to `1500 Ω` (evolved `r_damp = 419.8 Ω`), chained `RustEMX × RustSpice` adjoint FD parity **`2.63e-7`**, **0/0/0 KLayout 0.30.13 IHP DRC**, **0/0 KiCad 10.0.8 PCB DRC**, and Hamiltonian-passive VF (`imag_eig_count = 0`).
+- **Per-block 28 GHz signoff vs. same-host 3D-solid / 3D AWS Palace Order-2 (`475×–3,285×` speedup)**: `L_b` (`108.1 ms` vs `132.6 s`, `ΔS21 = 0.0015`), `L_c` (`92.3 ms` vs `303.2 s`, `ΔS21 = 0.0006`), `L_e` (`78.0 ms` vs `235.5 s`, `ΔS21 = 0.0007`), `bw` (`40.9 ms` vs `50.5 s`, `ΔS21 = 0.0618`), and 4L KiCad `pcb` (`757.9 ms` vs `359.7 s`, `ΔS21 = 0.0219`).
 
 | 28 GHz LNA Verification Stack (Unmodified IHP `cornerHBT.lib` + `vbic_1p3_5t.osdi`) | `S21` (dB) | `S11` (dB) | `S22` (dB) | `NF` (dB) | `K_min` (`1–61 GHz`) | Delta vs. Palace + `ngspice-47` |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| **Initial Unoptimized Baseline** (`RustEMX + RustSpice`) | `5.98` | `-2.89` | `-6.17` | `3.90` | `101.29` | — |
-| **Evolved (`RustEMX + RustSpice`)** | **`15.71`** | **`-20.01`** | **`-22.24`** | **`2.24`** | **`32.31`** | **`\|ΔS21\| = 0.396 dB`**, **`\|ΔNF\| = 0.026 dB`** |
-| **Black-Box Signoff (`AWS Palace Order-2 + RustSpice`)** | `15.31` | `-32.70` | `-15.62` | `2.25` | `33.22` *(28 GHz)* | `\|ΔS21\| = 0.006 dB`, `\|ΔNF\| = 0.024 dB` |
-| **Black-Box Signoff (`AWS Palace Order-2 + ngspice-47`)** | **`15.31`** | **`-32.12`** | **`-15.59`** | **`2.27`** | — | **External Referee Baseline** |
+| **Initial Unoptimized Baseline** (`RustEMX + RustSpice`) | `6.41` | `-3.28` | `-3.84` | `3.32` | `62.78` | — |
+| **Evolved (`RustEMX v0.2 + RustSpice`)** | **`17.19`** | **`-36.45`** | **`-32.28`** | **`2.17`** | **`26.04`** | **`\|ΔS21\| = 0.106 dB`**, **`\|ΔNF\| = 0.058 dB`** |
+| **Black-Box Signoff (`3D-Solid Palace O2 + RustSpice`)** | `17.07` | `-19.50` | `-19.18` | `2.23` | `26.26` *(28 GHz)* | `\|ΔS21\| = 0.013 dB`, `\|ΔNF\| = 0.000 dB` |
+| **Black-Box Signoff (`3D-Solid Palace O2 + ngspice-47`)** | **`17.09`** | **`-19.71`** | **`-19.30`** | **`2.23`** | — | **External Referee Baseline** |
 
-## 5. Honest v0.1 Qualification Limits & v0.2 Roadmap
+### 7.2 28 GHz Native KiCad `.kicad_pcb` Coupled-Line Bandpass Filter RSI (`examples/kicad_28ghz_bpf_rsi/`)
 
-In keeping with RustEDA's policy of reporting exact verification boundaries alongside headline speedups:
+- **52 live `rustemx backannotate` + conformal RWG-MPIE adjoint iterations in `154.98 s`** (`2.98 s/iter`, `0% GPU`), directly optimizing 7 coupled-line trace lengths, widths, and spacings inside a native KiCad `.kicad_pcb` board from a detuned `25.60 GHz` baseline to `28.0 GHz`:
 
-- **Thick-metal high-frequency Q / SRF & proximity loss**: v0.1 models `TopMetal2` (`3 µm`) and `1 oz` PCB copper as zero-thickness impedance sheets (`Z_s(ω)`) rather than finite-thickness 3D sidewall volumes. Consequently, while low-to-mid-band inductance matches AWS Palace to **`0.08%–0.95%`**, peak Q and SRF are overpredicted (`ihp_ind_1turn_oct` Q `+18.1%`; `ihp_ind_3turn_oct` Q `+30.8%`, SRF `+20.4%`) and `28–55 GHz` series resistance on LNA spirals is underpredicted (`16%–37%`). In the v0.1 28 GHz LNA RSI showcase, collector tank damping was kept within `r_damp ≤ 380 Ω` so the tank remains well-behaved under sheet-loss error.
-- **Distributed transmission-line phase dispersion**: Against AWS Palace Order-2 modal WavePorts, v0.1 lumped-port calibration shows `7.3°` phase error on `10 mm` `microstrip_50ohm_ro4350b` (`1–40 GHz`), `13°–29°` on `10 mm` `gcpw_50ohm_ro4350b` and 4-layer via transitions, and `23.4°` on `ihp_cpw_50ohm_tm2` at `110 GHz`. Phase-sensitive distributed components (couplers, edge-coupled filters, multi-millimeter mmWave lines) still require external 3D FEM signoff in v0.1.
-- **Large-board solver scaling & GPU coverage**: Single-frequency Apple Metal GPU blocked LU delivers `1.89×` speedup at `Nb = 2,133`, whereas multi-frequency sweeps run on CPU (`0% GPU`) and `pFFT` is not yet wired into a stratified multi-layer production GMRES preconditioner for `10k–50k`-unknown full KiCad boards.
-- **v0.2 Planned Targets**: (1) 3D thick-metal sidewall discretization targeting `|ΔQ_peak| ≤ 5%` and `|ΔSRF| ≤ 4%` against 3D-extruded AWS Palace Order-2; (2) conformal RWG/rooftop MPIE + modal WavePort SOC de-embedding targeting `≤ 2°–3°` distributed phase error across `1–60 GHz`; (3) stratified multi-layer `pFFT` + batched Metal GPU acceleration up to `50,000` unknowns; and (4) algebraic Hamiltonian passivity enforcement for Vector Fitting, public VNA/foundry silicon calibration, and unconstrained high-Q LNA + 28 GHz KiCad coupled-line bandpass filter RSI.
+| 28 GHz Native KiCad BPF Stage | `f0` (GHz) | `3 dB BW` (GHz) | `IL(28 GHz)` (dB) | `RL(28 GHz)` (dB) | `Rej(22 / 34 GHz)` (dB) | KiCad `10.0.8` DRC |
+| --- | ---: | ---: | ---: | ---: | ---: | :---: |
+| **Initial Detuned `.kicad_pcb`** (`RustEMX`) | `25.60` | `1.60` | `34.70` | `0.39` | `35.7 / 47.2` | `0 / 0` |
+| **Evolved `.kicad_pcb` (`RustEMX v0.2`)** | **`27.98`** | **`3.59`** | **`1.45`** | **`21.86`** | **`31.8 / 43.2`** | **`0 / 0`** |
+| **Black-Box Signoff (`3D AWS Palace O2`, `1,439.5 s`)** | **`27.78`** (`\|Δ\| = 0.208`) | **`3.61`** | **`1.41`** (**`\|Δ\| = 0.034`**) | **`21.16`** | **`29.9 / 38.6`** | **`0 / 0`** |
+
+- **Hamiltonian VF + `RustSpice` Verification**: 10-pole fit (`-61.59 dB` RMS, `hamiltonian_passive = true`, `imag_eig_count = 0`); `RustSpice .ac` matches Touchstone at `28 GHz` to **`0.000 dB`** (`-1.45 dB`), and `100 ns .tran` ringdown decays cleanly (`tail_max = 1.36e-12 V`, `stable = true`).
+
+## 8. Honest Qualification Boundaries
+
+- **Multi-layer stacked coils/baluns**: On 2-layer stacked symmetric coils (`ihp_ind_2turn_sym`) and 4-port baluns (`ihp_xfmr_1to1_balun`), v0.2's `Q_peak` sits cleanly between hollow surface-impedance Palace (`3d-si`) and volumetric solid Palace (`3d-solid`), while inductance matches to `0.35%–0.66%` and `max |ΔS| ≤ 0.015`.
+- **High-frequency 4L via-cavity modes (`> 20.5 GHz`)**: On `kicad_4l_diff_via_pair`, differential insertion loss matches 3D Palace O2 to `ΔSdd21 = 0.0071` through `20.5 GHz` (`0.0063 ps` skew), while `30–40 GHz` parallel-plate antipad resonances retain higher sensitivity to 3D via-barrel cavity modes.
+- **Non-planar 3D packages/connectors**: Arbitrary 3D coaxial connectors and molded packages are imported as Touchstone blocks (`rustemx cascade` / `RustSpice`), with external 3D FEM (`AWS Palace`) recommended for final non-planar mechanical signoff.
