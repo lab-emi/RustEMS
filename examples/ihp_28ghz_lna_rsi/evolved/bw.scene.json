@@ -170,7 +170,7 @@
         "y": 0,
         "z": 254000
       },
-      "loop_height_nm": 150000,
+      "loop_height_nm": 147935,
       "radius_nm": 12500,
       "sigma_s_per_m": 41000000.0,
       "segments": 4

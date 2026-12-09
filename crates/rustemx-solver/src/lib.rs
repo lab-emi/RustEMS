@@ -127,19 +127,35 @@ pub fn solve_scene(
             })
         }
         SolverTier::FullWave | SolverTier::Auto => {
-            let out = solve_rwg_mpie(scene, cfg, device_choice)?;
-            Ok(UnifiedSolveOutput {
-                network: out.network,
-                resolved_tier: SolverTier::FullWave,
-                num_nodes: out.num_nodes,
-                num_branches: out.num_branches,
-                actual_freq_solves: out.actual_freq_solves,
-                afs_used: out.afs_used,
-                iterative_pfft_used: out.iterative_pfft_used,
-                device_info: out.device_info,
-                sample_branch_currents: out.sample_branch_currents,
-                sample_freq_hz: out.sample_freq_hz,
-            })
+            if !scene.bondwires.is_empty() {
+                let out = solve_mpie(scene, cfg, device_choice)?;
+                Ok(UnifiedSolveOutput {
+                    network: out.network,
+                    resolved_tier: SolverTier::FullWave,
+                    num_nodes: out.num_nodes,
+                    num_branches: out.num_branches,
+                    actual_freq_solves: out.actual_freq_solves,
+                    afs_used: out.afs_used,
+                    iterative_pfft_used: out.iterative_pfft_used,
+                    device_info: out.device_info,
+                    sample_branch_currents: out.sample_branch_currents,
+                    sample_freq_hz: out.sample_freq_hz,
+                })
+            } else {
+                let out = solve_rwg_mpie(scene, cfg, device_choice)?;
+                Ok(UnifiedSolveOutput {
+                    network: out.network,
+                    resolved_tier: SolverTier::FullWave,
+                    num_nodes: out.num_nodes,
+                    num_branches: out.num_branches,
+                    actual_freq_solves: out.actual_freq_solves,
+                    afs_used: out.afs_used,
+                    iterative_pfft_used: out.iterative_pfft_used,
+                    device_info: out.device_info,
+                    sample_branch_currents: out.sample_branch_currents,
+                    sample_freq_hz: out.sample_freq_hz,
+                })
+            }
         }
     }
 }

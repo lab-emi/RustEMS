@@ -417,6 +417,18 @@ pub fn build_peec_model(scene: &Scene, cfg: &SolveConfig) -> Result<PeecModel> {
                     port_anchors_m.push(via.center_nm.to_meters());
                 }
             }
+            for bw in &scene.bondwires {
+                for end_pt in [bw.start_nm, bw.end_nm] {
+                    let pt2 = Point2Nm {
+                        x: end_pt.x,
+                        y: end_pt.y,
+                    };
+                    let ez_m = (end_pt.z as f64) * NM_TO_M;
+                    if (ez_m - z_em).abs() <= t_m + 50.0e-6 && shape.polygon.contains_point(pt2) {
+                        port_anchors_m.push(pt2.to_meters());
+                    }
+                }
+            }
             discretize_oriented_quad(
                 scene,
                 &layer_z_em,
@@ -1881,8 +1893,34 @@ fn discretize_oriented_quad(
         return;
     }
 
-    let use_2d_volumetric =
-        is_thick_3d && aspect >= 1.5 && len_v >= 1.2 * t_m && min_width_cells >= 2;
+    // Check whether any port touching this quad launches current transversely along `v_hat`
+    // (e.g. a wide bondwire launch pad fed across its short axis `len_v`). Equipotential
+    // cross-section collapse along `v_hat` (`use_2d_volumetric`) assumes longitudinal flow along
+    // `u_hat` and must NOT be used when a port feeds along `v_hat`!
+    let has_transverse_port = scene.ports.iter().any(|p| {
+        let check = |term: &rustemx_geom::PortTerminal| -> bool {
+            if term.layer != shape.layer {
+                return false;
+            }
+            let d_rad = term.direction_deg.to_radians();
+            let pdir = [d_rad.cos(), d_rad.sin()];
+            if (pdir[0] * v2[0] + pdir[1] * v2[1]).abs() <= 0.5 {
+                return false;
+            }
+            let pm = term.center_nm.to_meters();
+            let pu = (pm[0] - origin[0]) * u2[0] + (pm[1] - origin[1]) * u2[1];
+            let pv = (pm[0] - origin[0]) * v2[0] + (pm[1] - origin[1]) * v2[1];
+            let tol = 0.05 * len_u.max(len_v) + 1.0e-6;
+            pu >= -tol && pu <= len_u + tol && pv >= -tol && pv <= len_v + tol
+        };
+        check(&p.positive) || p.negative.as_ref().is_some_and(check)
+    });
+
+    let use_2d_volumetric = is_thick_3d
+        && !has_transverse_port
+        && aspect >= 1.5
+        && len_v >= 1.2 * t_m
+        && min_width_cells >= 2;
     if use_2d_volumetric {
         // Phase V2-1 Breakthrough: Equipotential Cross-Section Nodes + 2D (5 x 2) Volumetric Filaments!
         // - 1 equipotential node per longitudinal station (cuts N_n by 5x, eliminates all corner
@@ -2352,13 +2390,15 @@ fn discretize_oriented_quad(
                     let px = panel_center[0] - (0.5 * dv + probe_eps) * v2[0];
                     let py = panel_center[1] - (0.5 * dv + probe_eps) * v2[1];
                     exposed_sidewalls[0] =
-                        !point_inside_other_same_layer(scene, layer_idx, shape_idx, px, py);
+                        !point_inside_other_same_layer(scene, layer_idx, shape_idx, px, py)
+                            && !(has_transverse_port && is_near_port(pos[0], pos[1]));
                 }
                 if iv + 1 == nv {
                     let px = panel_center[0] + (0.5 * dv + probe_eps) * v2[0];
                     let py = panel_center[1] + (0.5 * dv + probe_eps) * v2[1];
                     exposed_sidewalls[1] =
-                        !point_inside_other_same_layer(scene, layer_idx, shape_idx, px, py);
+                        !point_inside_other_same_layer(scene, layer_idx, shape_idx, px, py)
+                            && !(has_transverse_port && is_near_port(pos[0], pos[1]));
                 }
                 if iu == 0 && u_strip_starts[iv] <= 1.0e-9 {
                     let px = panel_center[0] - (0.5 * cell_du + probe_eps) * u2[0];

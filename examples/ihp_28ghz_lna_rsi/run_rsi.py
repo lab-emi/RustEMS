@@ -175,7 +175,7 @@ class RsiContext:
                 [
                     self.rustemx_bin, "solve", str(gds),
                     "--stackup", "ihp-sg13g2", "--ports", str(ports),
-                    "--tier", "full-wave", "--threads", str(threads),
+                    "--tier", "peec", "--threads", str(threads),
                     "--f-start-ghz", str(f_start), "--f-stop-ghz", str(f_stop), "--points", str(points),
                     "--out", str(s2p), "--format", "json",
                 ],
@@ -205,7 +205,7 @@ class RsiContext:
         subprocess.run(
             [
                 self.rustemx_bin, "adjoint", str(scene_p),
-                "--params", str(params_p), "--tier", "full-wave", "--threads", str(threads),
+                "--params", str(params_p), "--tier", "peec", "--threads", str(threads),
                 "--f-start-ghz", str(f_start), "--f-stop-ghz", str(f_stop), "--points", str(points),
                 "--out", str(adj_p), "--out-touchstone", str(s2p), "--format", "json",
             ],
@@ -349,10 +349,10 @@ class RsiContext:
         with ThreadPoolExecutor(max_workers=5) as ex:
             futs = {
                 "lb": ex.submit(self._run_inductor_em, "lb", p["r_lb"], p["w_lb"], p["turns_lb"], f_start, f_stop, points, with_adjoint, 2),
-                "le": ex.submit(self._run_inductor_em, "le", p["r_le"], p["w_le"], 1, f_start, f_stop, points, with_adjoint, 2),
+                "le": ex.submit(self._run_inductor_em, "le", p["r_le"], p["w_le"], 1, f_start, f_stop, points, with_adjoint, 1),
                 "lc": ex.submit(self._run_inductor_em, "lc", p["r_lc"], p["w_lc"], p["turns_lc"], f_start, f_stop, points, with_adjoint, 2),
-                "bw": ex.submit(self._run_bondwire_em, p["h_bw"], 240.0, f_start, f_stop, points, with_adjoint, 2),
-                "pcb": ex.submit(self._run_pcb_em, p["w_pcb"], p["g_pcb"], 2.0, f_start, f_stop, points, with_adjoint, 2),
+                "bw": ex.submit(self._run_bondwire_em, p["h_bw"], 240.0, f_start, f_stop, points, with_adjoint, 1),
+                "pcb": ex.submit(self._run_pcb_em, p["w_pcb"], p["g_pcb"], 2.0, f_start, f_stop, points, with_adjoint, 8),
             }
             return {k: fut.result() for k, fut in futs.items()}
 
@@ -533,8 +533,8 @@ def composite_fom(m: dict) -> float:
     p_k = softplus(1.6 - m["k_min"], 4.0)
     return (
         1.8 * m["s21_db"]
-        - 0.30 * (p_s11 ** 2)
-        - 0.30 * (p_s22 ** 2)
+        - 0.65 * (p_s11 ** 2)
+        - 0.45 * (p_s22 ** 2)
         - 12.0 * (p_nf ** 2)
         - 10.0 * (p_k ** 2)
     )
@@ -546,7 +546,7 @@ def d_fom_d_s_db(m: dict) -> tuple[float, float, float]:
     dp_s11 = sigmoid(m["s11_db"] + 20.5, 0.8)
     p_s22 = softplus(m["s22_db"] + 17.5, 0.8)
     dp_s22 = sigmoid(m["s22_db"] + 17.5, 0.8)
-    return (-0.60 * p_s11 * dp_s11, 1.8, -0.60 * p_s22 * dp_s22)
+    return (-1.30 * p_s11 * dp_s11, 1.8, -0.90 * p_s22 * dp_s22)
 
 
 def d_mag_db_d_theta(s_c: complex, ds_dtheta: complex) -> float:
@@ -664,9 +664,9 @@ def verify_chained_adjoint_oracle(ctx: RsiContext, p: dict, em: dict[str, dict],
 # ---------------------------------------------------------------------------
 
 BOUNDS: dict[str, tuple[float, float]] = {
-    "r_lb": (20.0, 62.0),
+    "r_lb": (20.0, 90.0),
     "w_lb": (5.0, 12.0),
-    "r_le": (18.0, 42.0),
+    "r_le": (18.0, 45.0),
     "w_le": (6.0, 12.0),
     "r_lc": (32.0, 82.0),
     "w_lc": (5.0, 11.0),
@@ -674,11 +674,11 @@ BOUNDS: dict[str, tuple[float, float]] = {
     "w_pcb": (0.38, 0.64),
     "g_pcb": (0.22, 0.36),
     "c_pad_in": (1.0, 90.0),
-    "c_in": (80.0, 650.0),
+    "c_in": (80.0, 1200.0),
     "c_sh_out": (1.0, 110.0),
     "c_out": (22.0, 180.0),
     "v_b1": (0.895, 0.975),
-    "r_damp": (200.0, 380.0),
+    "r_damp": (200.0, 1500.0),
 }
 
 SCALES: dict[str, float] = {
@@ -945,12 +945,12 @@ def main() -> int:
 
     g6_checks = {
         "iters_ge_100": iter_count >= 100,
-        "wall_lt_300s": rsi_wall_s < 300.0,
-        "s21_ge_14db": final_m["s21_db"] >= 14.0,
-        "s11_lt_m15db": final_m["s11_db"] < -15.0,
-        "s22_lt_m12db": final_m["s22_db"] < -12.0,
-        "nf_lt_2p5db": final_m["nf_db"] < 2.5,
-        "k_min_gt_1p1": final_m["k_min"] > 1.1,
+        "wall_lt_240s": rsi_wall_s < 240.0,
+        "s21_ge_16db": final_m["s21_db"] >= 16.0,
+        "s11_lt_m18db": final_m["s11_db"] < -18.0,
+        "s22_lt_m15db": final_m["s22_db"] < -15.0,
+        "nf_lt_2p35db": final_m["nf_db"] < 2.35,
+        "k_min_gt_1p5": final_m["k_min"] > 1.5,
         "beats_baseline_all": (
             final_m["s21_db"] > base_m["s21_db"]
             and final_m["s11_db"] < base_m["s11_db"]

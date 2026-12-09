@@ -8,18 +8,18 @@
       "positive": {
         "mode": "coordinate",
         "layer": "TopMetal2",
-        "x_mm": -0.00575,
-        "y_mm": -0.08399999999999999,
-        "width_mm": 0.005,
+        "x_mm": -0.006019999999999999,
+        "y_mm": -0.106665,
+        "width_mm": 0.00554,
         "direction_deg": 270.0,
         "net": "P1"
       },
       "negative": {
         "mode": "coordinate",
         "layer": "Metal1",
-        "x_mm": -0.00575,
-        "y_mm": -0.08399999999999999,
-        "width_mm": 0.005,
+        "x_mm": -0.006019999999999999,
+        "y_mm": -0.106665,
+        "width_mm": 0.00554,
         "direction_deg": 270.0,
         "net": "GND_REF"
       }
@@ -31,18 +31,18 @@
       "positive": {
         "mode": "coordinate",
         "layer": "TopMetal2",
-        "x_mm": 0.00575,
-        "y_mm": -0.08399999999999999,
-        "width_mm": 0.005,
+        "x_mm": 0.006019999999999999,
+        "y_mm": -0.106665,
+        "width_mm": 0.00554,
         "direction_deg": 270.0,
         "net": "P2"
       },
       "negative": {
         "mode": "coordinate",
         "layer": "Metal1",
-        "x_mm": 0.00575,
-        "y_mm": -0.08399999999999999,
-        "width_mm": 0.005,
+        "x_mm": 0.006019999999999999,
+        "y_mm": -0.106665,
+        "width_mm": 0.00554,
         "direction_deg": 270.0,
         "net": "GND_REF"
       }

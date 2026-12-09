@@ -256,6 +256,7 @@ struct StackThickPerturb {
 fn build_stack_thick_perturbation(
     scene: &Scene,
     cfg: &SolveConfig,
+    full_wave: bool,
     kind: &AdjointParamKind,
 ) -> Result<Option<StackThickPerturb>> {
     let AdjointParamKind::StackupThickness { dielectric } = kind else {
@@ -268,7 +269,11 @@ fn build_stack_thick_perturbation(
     let h = (h_nm as f64) * NM_TO_M;
     let mut sc_p = scene.clone();
     apply_dielectric_thickness_nm(&mut sc_p.stackup, di, t0_nm + h_nm);
-    let m_p = build_peec_model(&sc_p, cfg)?;
+    let m_p = if full_wave {
+        crate::mpie::build_mpie_model(&sc_p, cfg)?
+    } else {
+        build_peec_model(&sc_p, cfg)?
+    };
     let zl_p = collect_z_bits(&m_p);
     Ok(Some(StackThickPerturb { sc_p, m_p, zl_p, h }))
 }
@@ -298,11 +303,15 @@ pub fn solve_with_adjoint(
         SolverTier::Peec => SolverTier::Peec,
         SolverTier::FullWave | SolverTier::Auto => SolverTier::FullWave,
     };
-    if resolved_tier == SolverTier::FullWave {
+    if resolved_tier == SolverTier::FullWave && scene.bondwires.is_empty() {
         return crate::rwg_adjoint::solve_rwg_with_adjoint(scene, cfg, params, device_choice);
     }
     let freqs = cfg.sweep.frequencies_hz(&cfg.limits)?;
-    let model = build_peec_model(scene, cfg)?;
+    let model = if resolved_tier == SolverTier::FullWave {
+        crate::mpie::build_mpie_model(scene, cfg)?
+    } else {
+        build_peec_model(scene, cfg)?
+    };
     solve_model_with_adjoint(
         scene,
         &model,
@@ -380,7 +389,7 @@ fn solve_model_with_adjoint(
         .collect::<Result<Vec<_>>>()?;
     let stack_thick_perturbs: Vec<Option<StackThickPerturb>> = params
         .par_iter()
-        .map(|p| build_stack_thick_perturbation(scene, cfg, &p.kind))
+        .map(|p| build_stack_thick_perturbation(scene, cfg, full_wave, &p.kind))
         .collect::<Result<Vec<_>>>()?;
 
     // 3. Evaluate reciprocal adjoint dZ_port/dp_k across all (freq, param) pairs with ZERO LU solves!
@@ -516,12 +525,16 @@ pub fn verify_adjoint_vs_fd(
     adj_out: &AdjointSolveOutput,
     rel_tol: f64,
 ) -> Result<Vec<FdVerificationEntry>> {
-    if adj_out.resolved_tier != SolverTier::Peec {
+    if adj_out.resolved_tier != SolverTier::Peec && scene.bondwires.is_empty() {
         return crate::rwg_adjoint::verify_rwg_adjoint_vs_fd(scene, cfg, params, adj_out, rel_tol);
     }
     let freqs = cfg.sweep.frequencies_hz(&cfg.limits)?;
-    let full_wave = false;
-    let model = build_peec_model(scene, cfg)?;
+    let full_wave = adj_out.resolved_tier != SolverTier::Peec;
+    let model = if full_wave {
+        crate::mpie::build_mpie_model(scene, cfg)?
+    } else {
+        build_peec_model(scene, cfg)?
+    };
     let (_, rho_min, rho_max) = compute_model_radial_bounds(&model);
     let h_scale = (rho_min * 20.0).max(1.0e-8);
     let np = model.ports.len();
@@ -535,7 +548,7 @@ pub fn verify_adjoint_vs_fd(
         // sharing the exact radial table bounds (rho_min, rho_max) of the forward solve so
         // spline knot placement is 100% invariant between forward, adjoint, and FD!
         let (sc_p, sc_m, mod_p, mod_m, h) =
-            build_fd_perturbed_pair(scene, cfg, &model, &param.kind)?;
+            build_fd_perturbed_pair(scene, cfg, &model, full_wave, &param.kind)?;
         let zl_p = collect_z_bits(&mod_p);
         let zl_m = collect_z_bits(&mod_m);
         for (fi, &freq_hz) in freqs.iter().enumerate() {
@@ -2741,6 +2754,7 @@ fn build_fd_perturbed_pair(
     scene: &Scene,
     cfg: &SolveConfig,
     model: &PeecModel,
+    full_wave: bool,
     kind: &AdjointParamKind,
 ) -> Result<(Scene, Scene, PeecModel, PeecModel, f64)> {
     match kind {
@@ -2754,8 +2768,16 @@ fn build_fd_perturbed_pair(
             let mut sc_m = scene.clone();
             apply_dielectric_thickness_nm(&mut sc_p.stackup, di, t0_nm + h_nm);
             apply_dielectric_thickness_nm(&mut sc_m.stackup, di, (t0_nm - h_nm).max(10));
-            let mod_p = build_peec_model(&sc_p, cfg)?;
-            let mod_m = build_peec_model(&sc_m, cfg)?;
+            let mod_p = if full_wave {
+                crate::mpie::build_mpie_model(&sc_p, cfg)?
+            } else {
+                build_peec_model(&sc_p, cfg)?
+            };
+            let mod_m = if full_wave {
+                crate::mpie::build_mpie_model(&sc_m, cfg)?
+            } else {
+                build_peec_model(&sc_m, cfg)?
+            };
             Ok((sc_p, sc_m, mod_p, mod_m, h))
         }
         AdjointParamKind::StackupEpsR { .. }

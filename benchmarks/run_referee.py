@@ -130,7 +130,12 @@ def build_gmsh_and_palace(
     bottom_is_pec_pre = stack.get("bottom_boundary") == "perfect_electric_conductor"
     use_waveports = False
     use_local_waveports = False
-    if bottom_is_pec_pre and len(scene["ports"]) >= 2 and not scene.get("vias") and not scene.get("bondwires"):
+    bw_strictly_interior = all(
+        (x_min + 0.02 * span < bw["start_nm"]["x"] * nm_to_u < x_max - 0.02 * span)
+        and (x_min + 0.02 * span < bw["end_nm"]["x"] * nm_to_u < x_max - 0.02 * span)
+        for bw in scene.get("bondwires", [])
+    )
+    if bottom_is_pec_pre and len(scene["ports"]) >= 2 and not scene.get("vias") and bw_strictly_interior:
         all_edge_x = True
         xmin_ports = []
         xmax_ports = []

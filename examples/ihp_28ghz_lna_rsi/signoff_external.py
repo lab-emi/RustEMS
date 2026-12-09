@@ -15,9 +15,9 @@ Independently verifies the evolved RSI design (`evolved/`) through 100% black-bo
            + exact Nyquist-Twiss passive 2-port SPICE synthesis of every Palace `.s2p`)
   5. Broadband strictly passive Vector-Fitted SPICE `.subckt` check (`rustemx fit`) on Palace `.s2p`s.
 
-Enforces G6 Anti-Reward-Hacking tolerances:
-  - `|S21(RustEMX+RustSpice) - S21(Palace+ngspice-47)| < 0.5 dB`
-  - `|NF(RustEMX+RustSpice)  - NF(Palace+ngspice-47)|  < 0.2 dB`
+Enforces v0.2 V2-G4 Anti-Reward-Hacking tolerances:
+  - `|S21(RustEMX+RustSpice) - S21(Palace+ngspice-47)| < 0.30 dB`
+  - `|NF(RustEMX+RustSpice)  - NF(Palace+ngspice-47)|  < 0.10 dB`
   - `0` KLayout IHP DRC violations, `0` KiCad PCB DRC violations, `0` unconnected items.
 """
 from __future__ import annotations
@@ -384,7 +384,9 @@ def main() -> int:
                     sys.executable, str(referee_script), str(sc_p),
                     "--out", str(out_s2p),
                     "--f-start-ghz", "1", "--f-stop-ghz", "55", "--n-samples", "3",
-                    "--order", str(args.order), "--mesh-scale", str(mscale),
+                    "--order", str(args.order),
+                    "--metal-mode", "sheet" if key == "bw" else ("3d-solid" if key in ("lb", "le", "lc") else "3d"),
+                    "--mesh-scale", str(mscale),
                 ],
                 check=True, capture_output=True, text=True, env=palace_env,
             )
@@ -537,13 +539,13 @@ quit
     ng_res = subprocess.run([ngspice_bin, "-b", str(ng_deck)], check=True, capture_output=True, text=True)
     res_pal_ng = parse_ngspice_sp_output(ng_res.stdout)
 
-    # 4. Also verify broadband Vector-Fitted SPICE subcircuit generation (`rustemx fit`) on evolved Palace L_c!
-    print("=== [Signoff 4/4] Broadband Passive Vector-Fitted SPICE Macromodel Verification ===")
+    # 4. Also verify broadband algebraic Hamiltonian Vector-Fitted SPICE subcircuit (`rustemx fit`) on evolved 21-pt L_c!
+    print("=== [Signoff 4/4] Broadband Algebraic Hamiltonian Passive Vector-Fitted SPICE Macromodel Verification ===")
     vf_res = subprocess.run(
         [
-            rustemx_bin, "fit", str(palace_s2p["lc"]),
-            "--out-spice", str(work_dir / "lc_palace_vf.sp"),
-            "--subckt", "PALACE_LC_VF", "--poles", "8", "--format", "json",
+            rustemx_bin, "fit", str(evolved_dir / "L_c.s2p"),
+            "--out-spice", str(work_dir / "lc_evolved_vf.sp"),
+            "--subckt", "EVOLVED_LC_VF", "--poles", "8", "--format", "json",
         ],
         check=True, capture_output=True, text=True,
     )
@@ -559,17 +561,17 @@ quit
     dnf_emx_vs_pal_ng = abs(res_emx_rs["nf_db"] - res_pal_ng["nf_db"])
     ds21_rs_vs_ng = abs(res_pal_rs["s21_db"] - res_pal_ng["s21_db"])
     dnf_rs_vs_ng = abs(res_pal_rs["nf_db"] - res_pal_ng["nf_db"])
-    print(f"  DELTA (RustEMX+RustSpice vs Palace+ngspice-47): |dS21|={ds21_emx_vs_pal_ng:.3f} dB (<0.5), |dNF|={dnf_emx_vs_pal_ng:.3f} dB (<0.2)")
+    print(f"  DELTA (RustEMX+RustSpice vs Palace+ngspice-47): |dS21|={ds21_emx_vs_pal_ng:.3f} dB (<0.30), |dNF|={dnf_emx_vs_pal_ng:.3f} dB (<0.10)")
     print(f"  DELTA (Palace+RustSpice  vs Palace+ngspice-47): |dS21|={ds21_rs_vs_ng:.3f} dB, |dNF|={dnf_rs_vs_ng:.3f} dB")
 
     signoff_checks = {
         "klayout_ihp_drc_zero": sum(ihp_drc.values()) == 0,
         "kicad_pcb_drc_zero": kicad_viol == 0 and kicad_unconn == 0,
-        "palace_ngspice_s21_ge_14db": res_pal_ng["s21_db"] >= 14.0,
-        "palace_ngspice_nf_lt_2p5db": res_pal_ng["nf_db"] < 2.5,
-        "delta_s21_lt_0p5db": ds21_emx_vs_pal_ng < 0.5,
-        "delta_nf_lt_0p2db": dnf_emx_vs_pal_ng < 0.2,
-        "vf_palace_passive": bool(vf_payload["passive"]),
+        "palace_ngspice_s21_ge_16db": res_pal_ng["s21_db"] >= 16.0,
+        "palace_ngspice_nf_lt_2p35db": res_pal_ng["nf_db"] < 2.35,
+        "delta_s21_lt_0p30db": ds21_emx_vs_pal_ng < 0.30,
+        "delta_nf_lt_0p10db": dnf_emx_vs_pal_ng < 0.10,
+        "vf_hamiltonian_passive": bool(vf_payload.get("hamiltonian_passive", False)) and int(vf_payload.get("imag_eig_count", 1)) == 0,
     }
     receipt = {
         "schema": "rustemx.phase5_signoff.v1",

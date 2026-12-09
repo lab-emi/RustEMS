@@ -1,0 +1,73 @@
+{
+  "schema": "rustemx.bpf_rsi_summary.v1",
+  "total_iterations": 52,
+  "rsi_wall_s": 154.984,
+  "ms_per_iter": 2980.5,
+  "baseline": {
+    "params": {
+      "l1_mm": 1.64,
+      "l2_mm": 1.66,
+      "w1_mm": 0.46,
+      "wr1_mm": 0.48,
+      "wr2_mm": 0.5,
+      "s1_mm": 0.22,
+      "s2_mm": 0.42
+    },
+    "metrics": {
+      "f0_ghz": 25.5973,
+      "f_low_3db_ghz": 24.7995,
+      "f_high_3db_ghz": 26.395,
+      "bw_3db_ghz": 1.5955,
+      "il_peak_db": 3.3419,
+      "s21_28ghz_db": -34.7034,
+      "il_28ghz_db": 34.7034,
+      "rl_28ghz_db": 0.3913,
+      "rej_22ghz_db": 35.7303,
+      "rej_34ghz_db": 47.1953
+    },
+    "drc": {
+      "violations": 0,
+      "unconnected": 0
+    }
+  },
+  "evolved": {
+    "params": {
+      "l1_mm": 1.54745,
+      "l2_mm": 1.52181,
+      "w1_mm": 0.24,
+      "wr1_mm": 0.39903,
+      "wr2_mm": 0.37135,
+      "s1_mm": 0.095,
+      "s2_mm": 0.30421
+    },
+    "metrics": {
+      "f0_ghz": 27.9831,
+      "f_low_3db_ghz": 26.1897,
+      "f_high_3db_ghz": 29.7765,
+      "bw_3db_ghz": 3.5867,
+      "il_peak_db": 1.3457,
+      "s21_28ghz_db": -1.4491,
+      "il_28ghz_db": 1.4491,
+      "rl_28ghz_db": 21.8576,
+      "rej_22ghz_db": 31.8451,
+      "rej_34ghz_db": 43.2219
+    },
+    "drc": {
+      "violations": 0,
+      "unconnected": 0
+    }
+  },
+  "checks": {
+    "iters_ge_50": true,
+    "wall_lt_180s": true,
+    "baseline_detuned": true,
+    "f0_within_28p0_pm_0p1ghz": true,
+    "bw_3db_in_2p5_to_4p0ghz": true,
+    "il_28ghz_lt_2p0db": true,
+    "rl_28ghz_gt_18db": true,
+    "stopband_22ghz_gt_25db": true,
+    "stopband_34ghz_gt_25db": true,
+    "kicad_drc_zero": true
+  },
+  "all_passed": true
+}
