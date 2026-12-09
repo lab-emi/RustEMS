@@ -1,5 +1,5 @@
 {
-  "schema": "rustemx.stackup.v1",
+  "schema": "rustems.stackup.v1",
   "name": "ro4350b-4l",
   "domain": "pcb",
   "bottom_boundary": "open_half_space",

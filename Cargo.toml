@@ -1,13 +1,13 @@
 [workspace]
 members = [
-    "crates/rustemx-stack",
-    "crates/rustemx-geom",
-    "crates/rustemx-frontends",
-    "crates/rustemx-network",
-    "crates/rustemx-solver",
-    "crates/rustemx-cli",
+    "crates/rustems-stack",
+    "crates/rustems-geom",
+    "crates/rustems-frontends",
+    "crates/rustems-network",
+    "crates/rustems-solver",
+    "crates/rustems-cli",
 ]
-default-members = ["crates/rustemx-cli"]
+default-members = ["crates/rustems-cli"]
 resolver = "3"
 
 [workspace.package]
@@ -17,14 +17,14 @@ rust-version = "1.100"
 license = "Apache-2.0"
 publish = false
 authors = ["RustEDA contributors"]
-repository = "https://github.com/lab-emi/RustEMX"
+repository = "https://github.com/lab-emi/RustEMS"
 
 [workspace.dependencies]
-rustemx-stack = { path = "crates/rustemx-stack" }
-rustemx-geom = { path = "crates/rustemx-geom" }
-rustemx-frontends = { path = "crates/rustemx-frontends" }
-rustemx-network = { path = "crates/rustemx-network" }
-rustemx-solver = { path = "crates/rustemx-solver" }
+rustems-stack = { path = "crates/rustems-stack" }
+rustems-geom = { path = "crates/rustems-geom" }
+rustems-frontends = { path = "crates/rustems-frontends" }
+rustems-network = { path = "crates/rustems-network" }
+rustems-solver = { path = "crates/rustems-solver" }
 rusteda-compute = { git = "https://github.com/lab-emi/RustEDA-Common.git", rev = "ed184675a2e07c61957e2b392c5c937ff0581de7", features = ["metal"] }
 bytemuck = { version = "1.25", features = ["derive"] }
 clap = { version = "4.6", features = ["derive", "env"] }

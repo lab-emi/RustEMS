@@ -955,29 +955,29 @@ dependencies = [
 ]
 
 [[package]]
-name = "rustemx-cli"
+name = "rustems-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
  "num-complex",
  "rayon",
  "rusteda-compute",
- "rustemx-frontends",
- "rustemx-geom",
- "rustemx-network",
- "rustemx-solver",
- "rustemx-stack",
+ "rustems-frontends",
+ "rustems-geom",
+ "rustems-network",
+ "rustems-solver",
+ "rustems-stack",
  "serde",
  "serde_json",
 ]
 
 [[package]]
-name = "rustemx-frontends"
+name = "rustems-frontends"
 version = "0.1.0"
 dependencies = [
  "flate2",
- "rustemx-geom",
- "rustemx-stack",
+ "rustems-geom",
+ "rustems-stack",
  "serde",
  "serde_json",
  "tempfile",
@@ -985,17 +985,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "rustemx-geom"
+name = "rustems-geom"
 version = "0.1.0"
 dependencies = [
- "rustemx-stack",
+ "rustems-stack",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
 ]
 
 [[package]]
-name = "rustemx-network"
+name = "rustems-network"
 version = "0.1.0"
 dependencies = [
  "faer",
@@ -1007,7 +1007,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "rustemx-solver"
+name = "rustems-solver"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
@@ -1016,16 +1016,16 @@ dependencies = [
  "rayon",
  "rustc-hash",
  "rusteda-compute",
- "rustemx-geom",
- "rustemx-network",
- "rustemx-stack",
+ "rustems-geom",
+ "rustems-network",
+ "rustems-stack",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
 ]
 
 [[package]]
-name = "rustemx-stack"
+name = "rustems-stack"
 version = "0.1.0"
 dependencies = [
  "num-complex",

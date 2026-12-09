@@ -11,9 +11,9 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[3]
-MOD = ROOT / "modules/RustEMX"
-BIN = ROOT / ".work/target/RustEMX/release/rustemx"
-REF_DIR = ROOT / ".work/rustemx-referee"
+MOD = ROOT / "modules/RustEMS"
+BIN = ROOT / ".work/target/RustEMS/release/rustems"
+REF_DIR = ROOT / ".work/rustems-referee"
 OUT_DIR = ROOT / ".work/tmp/phase3"
 sys.path.insert(0, str(MOD / "benchmarks"))
 import verify_phase2 as vp  # noqa: E402
@@ -36,7 +36,7 @@ def run_fw(src: Path, out_snp: Path, f0: float, f1: float, pts: int,
     res = subprocess.run(cmd, capture_output=True, text=True, check=False)
     ms = (time.perf_counter() - t0) * 1e3
     if res.returncode not in (0, 1):
-        raise RuntimeError(f"rustemx solve failed ({res.returncode}): {res.stderr}\n{res.stdout}")
+        raise RuntimeError(f"rustems solve failed ({res.returncode}): {res.stderr}\n{res.stdout}")
     return json.loads(res.stdout), ms
 
 

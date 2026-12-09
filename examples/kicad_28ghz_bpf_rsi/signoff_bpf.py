@@ -8,7 +8,7 @@ Independently verifies the evolved `.kicad_pcb` (`evolved/bpf_28ghz_evolved.kica
   2. Black-box 3D-extruded AWS Palace v0.20.0 Order-2 (`--metal-mode 3d --order 2`):
        - `|Delta f0| <= 0.30 GHz`
        - `|Delta S21(28 GHz)| <= 0.35 dB`
-  3. Algebraic Hamiltonian Vector-Fitted SPICE `.subckt` (`rustemx fit`):
+  3. Algebraic Hamiltonian Vector-Fitted SPICE `.subckt` (`rustems fit`):
        - `hamiltonian_passive == true`, `imag_eig_count == 0`, `rms_db < -50 dB`
   4. `RustSpice` `.ac` frequency-domain verification & `100 ns` `.tran` step-ringdown stability.
 """
@@ -136,7 +136,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="External 3D Palace Order-2 + RustSpice signoff for 28 GHz KiCad BPF")
     ap.add_argument("--evolved-dir", default=str(THIS_DIR / "evolved"))
     ap.add_argument("--work-dir", default=str(find_repo_root() / ".work/tmp/bpf_28ghz_signoff"))
-    ap.add_argument("--receipt", default=str(find_repo_root() / ".work/rustemx-v02-gates/phase5_bpf_signoff.json"))
+    ap.add_argument("--receipt", default=str(find_repo_root() / ".work/rustems-v02-gates/phase5_bpf_signoff.json"))
     ap.add_argument("--order", type=int, default=2)
     ap.add_argument("--n-samples", type=int, default=13)
     ap.add_argument("--mesh-scale", type=float, default=1.0)
@@ -148,15 +148,15 @@ def main() -> int:
     work_dir = Path(args.work_dir).resolve()
     work_dir.mkdir(parents=True, exist_ok=True)
 
-    rustemx_bin = resolve_tool("RUSTEMX_BIN", repo_root / ".work/target/RustEMX/release/rustemx", "rustemx")
+    rustems_bin = resolve_tool("RUSTEMS_BIN", repo_root / ".work/target/RustEMS/release/rustems", "rustems")
     rustspice_bin = resolve_tool("RUSTSPICE_BIN", repo_root / ".work/target/RustSpice/release/rustspice", "rustspice")
-    palace_bin = resolve_tool("RUSTEMX_PALACE", repo_root / ".work/referee-tools/palace/bin/palace", "palace")
+    palace_bin = resolve_tool("RUSTEMS_PALACE", repo_root / ".work/referee-tools/palace/bin/palace", "palace")
     kicad_cli_bin = resolve_tool("KICAD_CLI_BIN", None, "kicad-cli")
-    referee_script = (repo_root / "modules/RustEMX/benchmarks/run_referee.py").resolve()
+    referee_script = (repo_root / "modules/RustEMS/benchmarks/run_referee.py").resolve()
 
     pcb_p = evolved_dir / "bpf_28ghz_evolved.kicad_pcb"
     ports_p = THIS_DIR / "bpf_28ghz.ports.json"
-    emx_s2p = evolved_dir / "bpf_28ghz_evolved.s2p"
+    ems_s2p = evolved_dir / "bpf_28ghz_evolved.s2p"
     rsi_summary = json.loads((evolved_dir / "bpf_rsi_summary.json").read_text())
 
     # 1. Black-box KiCad PCB DRC
@@ -176,7 +176,7 @@ def main() -> int:
     sc_p = work_dir / "bpf_evolved.scene.json"
     subprocess.run(
         [
-            rustemx_bin, "inspect", str(pcb_p),
+            rustems_bin, "inspect", str(pcb_p),
             "--stackup", "ro4350b-2l", "--ports", str(ports_p),
             "--out-scene", str(sc_p), "--quiet",
         ],
@@ -195,7 +195,7 @@ def main() -> int:
                 "--order", str(args.order), "--metal-mode", "3d", "--mesh-scale", str(args.mesh_scale),
             ],
             check=True, capture_output=True, text=True,
-            env={**os.environ, "RUSTEMX_PALACE": palace_bin},
+            env={**os.environ, "RUSTEMS_PALACE": palace_bin},
         )
         m_js = res.stdout[res.stdout.rfind("{"):]
         pal_meta = json.loads(m_js) if m_js.startswith("{") else {"wall_s": round(time.perf_counter() - t0, 2)}
@@ -203,17 +203,17 @@ def main() -> int:
             pal_meta["out_snp"] = Path(pal_meta["out_snp"]).name
     pal_wall_s = round(time.perf_counter() - t0, 2)
 
-    emx_rows = load_s2p(emx_s2p)
+    ems_rows = load_s2p(ems_s2p)
     pal_rows = load_s2p(pal_s2p)
-    emx_m = extract_bpf_metrics(emx_rows)
+    ems_m = extract_bpf_metrics(ems_rows)
     pal_m = extract_bpf_metrics(pal_rows)
 
-    df0_ghz = abs(emx_m["f0_ghz"] - pal_m["f0_ghz"])
-    ds21_28_db = abs(emx_m["s21_28ghz_db"] - pal_m["s21_28ghz_db"])
+    df0_ghz = abs(ems_m["f0_ghz"] - pal_m["f0_ghz"])
+    ds21_28_db = abs(ems_m["s21_28ghz_db"] - pal_m["s21_28ghz_db"])
     print(
-        f"  RustEMX RWG-MPIE: f0={emx_m['f0_ghz']:.3f} GHz  BW={emx_m['bw_3db_ghz']:.3f} GHz  "
-        f"IL(28G)={emx_m['il_28ghz_db']:.2f} dB  RL(28G)={emx_m['rl_28ghz_db']:.2f} dB  "
-        f"Rej(22/34G)={emx_m['rej_22ghz_db']:.1f}/{emx_m['rej_34ghz_db']:.1f} dB"
+        f"  RustEMS RWG-MPIE: f0={ems_m['f0_ghz']:.3f} GHz  BW={ems_m['bw_3db_ghz']:.3f} GHz  "
+        f"IL(28G)={ems_m['il_28ghz_db']:.2f} dB  RL(28G)={ems_m['rl_28ghz_db']:.2f} dB  "
+        f"Rej(22/34G)={ems_m['rej_22ghz_db']:.1f}/{ems_m['rej_34ghz_db']:.1f} dB"
     )
     print(
         f"  Palace 3D O{args.order}   : f0={pal_m['f0_ghz']:.3f} GHz  BW={pal_m['bw_3db_ghz']:.3f} GHz  "
@@ -222,12 +222,12 @@ def main() -> int:
     )
     print(f"  DELTA vs 3D Palace O{args.order}: |df0|={df0_ghz:.3f} GHz (<=0.30), |dS21(28G)|={ds21_28_db:.3f} dB (<=0.35)")
 
-    # 3. Algebraic Hamiltonian Passive Vector Fitting (`rustemx fit`)
+    # 3. Algebraic Hamiltonian Passive Vector Fitting (`rustems fit`)
     print("=== [BPF Signoff 3/4] Algebraic Hamiltonian Vector Fitting ===")
     vf_sp = evolved_dir / "bpf_28ghz_evolved_vf.sp"
     vf_res = subprocess.run(
         [
-            rustemx_bin, "fit", str(emx_s2p),
+            rustems_bin, "fit", str(ems_s2p),
             "--out-spice", str(vf_sp), "--subckt", "BPF_28GHZ_VF",
             "--poles", "12", "--iterations", "12", "--format", "json",
         ],
@@ -299,7 +299,7 @@ Rl p2 0 50
     vp2_ac = ac_map.get("v(p2)") or ac_map.get("p2") or []
     i28_ac = min(range(len(ac_freqs)), key=lambda i: abs(ac_freqs[i] - 28e9))
     ac_s21_28_db = 20.0 * math.log10(max(abs(vp2_ac[i28_ac]), 1e-12)) if vp2_ac else float("nan")
-    ac_vs_emx_db = abs(ac_s21_28_db - emx_m["s21_28ghz_db"])
+    ac_vs_ems_db = abs(ac_s21_28_db - ems_m["s21_28ghz_db"])
 
     tran_deck = work_dir / "bpf_vf_tran.sp"
     tran_raw = work_dir / "bpf_vf_tran.raw"
@@ -328,7 +328,7 @@ Rl p2 0 50
         and tran_tail_max < 0.05
     )
     print(
-        f"  RustSpice .ac @28G: S21={ac_s21_28_db:.2f} dB (|d|={ac_vs_emx_db:.3f} dB vs Touchstone) | "
+        f"  RustSpice .ac @28G: S21={ac_s21_28_db:.2f} dB (|d|={ac_vs_ems_db:.3f} dB vs Touchstone) | "
         f"100 ns .tran: max|V|={tran_max_abs:.4f} V, tail_max={tran_tail_max:.2e} V, stable={tran_stable}"
     )
 
@@ -338,14 +338,14 @@ Rl p2 0 50
         "delta_s21_28ghz_le_0p35db": ds21_28_db <= 0.35,
         "vf_hamiltonian_passive": bool(vf_pl.get("hamiltonian_passive", False)) and int(vf_pl.get("imag_eig_count", 1)) == 0,
         "vf_rms_lt_m50db": float(vf_pl.get("rms_error_db", 0.0)) < -50.0,
-        "rustspice_ac_matches_s2p": math.isfinite(ac_vs_emx_db) and ac_vs_emx_db < 0.10,
+        "rustspice_ac_matches_s2p": math.isfinite(ac_vs_ems_db) and ac_vs_ems_db < 0.10,
         "rustspice_tran_100ns_stable": tran_stable,
     }
     receipt = {
-        "schema": "rustemx.phase5_bpf_signoff.v1",
+        "schema": "rustems.phase5_bpf_signoff.v1",
         "rsi": rsi_summary,
         "external_drc": {"kicad_cli_violations": kicad_viol, "kicad_cli_unconnected": kicad_unconn},
-        "rustemx_evolved_metrics": emx_m,
+        "rustems_evolved_metrics": ems_m,
         "palace_3d_order2_metrics": pal_m,
         "palace_meta": pal_meta,
         "abs_delta_f0_ghz": round(df0_ghz, 4),
@@ -353,7 +353,7 @@ Rl p2 0 50
         "vector_fit": vf_pl,
         "rustspice_verify": {
             "ac_s21_28ghz_db": round(ac_s21_28_db, 4) if math.isfinite(ac_s21_28_db) else None,
-            "ac_vs_touchstone_db": round(ac_vs_emx_db, 4) if math.isfinite(ac_vs_emx_db) else None,
+            "ac_vs_touchstone_db": round(ac_vs_ems_db, 4) if math.isfinite(ac_vs_ems_db) else None,
             "tran_100ns_points": len(vp2_t),
             "tran_100ns_max_abs_v": round(tran_max_abs, 5) if math.isfinite(tran_max_abs) else None,
             "tran_100ns_tail_max_v": round(tran_tail_max, 6) if math.isfinite(tran_tail_max) else None,

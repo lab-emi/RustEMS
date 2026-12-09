@@ -135,7 +135,7 @@
 			(outputdirectory "")
 		)
 	)
-	(footprint "RustEMX:RF_Pad"
+	(footprint "RustEMS:RF_Pad"
 		(layer "F.Cu")
 		(uuid "6d8c5511-97d4-5524-a5de-fbfd8b7bf6e1")
 		(at 3 4.5)
@@ -195,7 +195,7 @@
 		)
 		(embedded_fonts no)
 	)
-	(footprint "RustEMX:RF_Pad"
+	(footprint "RustEMS:RF_Pad"
 		(layer "F.Cu")
 		(uuid "9853ef7a-ba9e-5e65-aa97-b6fad0d60c35")
 		(at 3 5.5)
@@ -255,7 +255,7 @@
 		)
 		(embedded_fonts no)
 	)
-	(footprint "RustEMX:RF_Pad"
+	(footprint "RustEMS:RF_Pad"
 		(layer "B.Cu")
 		(uuid "17d79466-ffd2-5f0c-9704-93f150303c2e")
 		(at 13 4.5)
@@ -315,7 +315,7 @@
 		)
 		(embedded_fonts no)
 	)
-	(footprint "RustEMX:RF_Pad"
+	(footprint "RustEMS:RF_Pad"
 		(layer "B.Cu")
 		(uuid "4585f27f-120d-517f-8d39-755b0ac5c0a8")
 		(at 13 5.5)

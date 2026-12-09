@@ -9,15 +9,15 @@ Independently verifies the evolved RSI design (`evolved/`) through 100% black-bo
   3. Black-box AWS Palace 3D FEM (Order-2) on ALL evolved EM blocks (`L_b`, `L_e`, `L_c`, 3D bondwire,
      and 4-layer KiCad RO4350B launch)
   4. Cross-simulator LNA verification at 28 GHz:
-       (a) `RustEMX` + `RustSpice` (evolved design)
+       (a) `RustEMS` + `RustSpice` (evolved design)
        (b) `AWS Palace 3D FEM` + `RustSpice`
        (c) `AWS Palace 3D FEM` + Black-box `ngspice-47` (unmodified IHP `cornerHBT.lib` + `vbic_1p3_5t.osdi`
            + exact Nyquist-Twiss passive 2-port SPICE synthesis of every Palace `.s2p`)
-  5. Broadband strictly passive Vector-Fitted SPICE `.subckt` check (`rustemx fit`) on Palace `.s2p`s.
+  5. Broadband strictly passive Vector-Fitted SPICE `.subckt` check (`rustems fit`) on Palace `.s2p`s.
 
 Enforces v0.2 V2-G4 Anti-Reward-Hacking tolerances:
-  - `|S21(RustEMX+RustSpice) - S21(Palace+ngspice-47)| < 0.30 dB`
-  - `|NF(RustEMX+RustSpice)  - NF(Palace+ngspice-47)|  < 0.10 dB`
+  - `|S21(RustEMS+RustSpice) - S21(Palace+ngspice-47)| < 0.30 dB`
+  - `|NF(RustEMS+RustSpice)  - NF(Palace+ngspice-47)|  < 0.10 dB`
   - `0` KLayout IHP DRC violations, `0` KiCad PCB DRC violations, `0` unconnected items.
 """
 from __future__ import annotations
@@ -59,10 +59,10 @@ def resolve_tool(env_key: str, default_path: Path | None, bin_name: str) -> str:
 
 
 def resolve_ihp_pdk(cli_pdk: str | None) -> Path:
-    for cand in (cli_pdk, os.environ.get("RUSTEMX_IHP_PDK"), os.environ.get("IHP_PDK_ROOT")):
+    for cand in (cli_pdk, os.environ.get("RUSTEMS_IHP_PDK"), os.environ.get("IHP_PDK_ROOT")):
         if cand and Path(cand).is_dir():
             return Path(cand).resolve()
-    raise FileNotFoundError("Pass --pdk-root or set $RUSTEMX_IHP_PDK / $IHP_PDK_ROOT")
+    raise FileNotFoundError("Pass --pdk-root or set $RUSTEMS_IHP_PDK / $IHP_PDK_ROOT")
 
 
 # ---------------------------------------------------------------------------
@@ -273,7 +273,7 @@ def main() -> int:
     ap.add_argument("--evolved-dir", default=str(THIS_DIR / "evolved"))
     ap.add_argument("--work-dir", default=".work/tmp/phase5b/signoff")
     ap.add_argument("--pdk-root", default=None)
-    ap.add_argument("--receipt", default=".work/rustemx-gates/phase5.json")
+    ap.add_argument("--receipt", default=".work/rustems-gates/phase5.json")
     ap.add_argument("--order", type=int, default=2, help="AWS Palace FEM basis order (default 2)")
     ap.add_argument("--reuse-palace", action="store_true", help="Reuse existing *.palace.s2p files in work-dir if present")
     args = ap.parse_args()
@@ -284,10 +284,10 @@ def main() -> int:
     work_dir = Path(args.work_dir).resolve()
     work_dir.mkdir(parents=True, exist_ok=True)
 
-    rustemx_bin = resolve_tool("RUSTEMX_BIN", repo_root / ".work/target/RustEMX/release/rustemx", "rustemx")
+    rustems_bin = resolve_tool("RUSTEMS_BIN", repo_root / ".work/target/RustEMS/release/rustems", "rustems")
     rustspice_bin = resolve_tool("RUSTSPICE_BIN", repo_root / ".work/target/RustSpice/release/rustspice", "rustspice")
-    osdi_path = resolve_tool("RUSTEMX_OSDI", repo_root / ".work/osdi/vbic_1p3_5t.osdi", "vbic_1p3_5t.osdi")
-    palace_bin = resolve_tool("RUSTEMX_PALACE", repo_root / ".work/referee-tools/palace/bin/palace", "palace")
+    osdi_path = resolve_tool("RUSTEMS_OSDI", repo_root / ".work/osdi/vbic_1p3_5t.osdi", "vbic_1p3_5t.osdi")
+    palace_bin = resolve_tool("RUSTEMS_PALACE", repo_root / ".work/referee-tools/palace/bin/palace", "palace")
     klayout_bin = resolve_tool("KLAYOUT_BIN", None, "klayout")
     kicad_cli_bin = resolve_tool("KICAD_CLI_BIN", None, "kicad-cli")
     ngspice_bin = resolve_tool("NGSPICE_BIN", None, "ngspice")
@@ -298,7 +298,7 @@ def main() -> int:
     ihp_drc_rule = (pdk_root / "libs.tech/klayout/tech/drc/ihp-sg13g2.drc").resolve()
     conn_s2p = (THIS_DIR / "connector_2p92mm_palace.s2p").resolve()
     pcb_stackup = (THIS_DIR / "ro4350b_4l_rf_top.json").resolve()
-    referee_script = (repo_root / "modules/RustEMX/benchmarks/run_referee.py").resolve()
+    referee_script = (repo_root / "modules/RustEMS/benchmarks/run_referee.py").resolve()
 
     # 1. External Black-Box DRC (KLayout IHP SG13G2 + kicad-cli pcb drc)
     print("=== [Signoff 1/4] Black-Box Foundry DRC (KLayout IHP SG13G2) & KiCad PCB DRC ===")
@@ -343,7 +343,7 @@ def main() -> int:
         sc_p = work_dir / f"{key}.scene.json"
         subprocess.run(
             [
-                rustemx_bin, "inspect", str(evolved_dir / gds_name),
+                rustems_bin, "inspect", str(evolved_dir / gds_name),
                 "--stackup", "ihp-sg13g2", "--ports", str(evolved_dir / ports_name),
                 "--out-scene", str(sc_p), "--quiet",
             ],
@@ -358,7 +358,7 @@ def main() -> int:
     pcb_sc = work_dir / "pcb.scene.json"
     subprocess.run(
         [
-            rustemx_bin, "inspect", str(pcb_p),
+            rustems_bin, "inspect", str(pcb_p),
             "--stackup", str(pcb_stackup), "--ports", str(evolved_dir / "lna_launch_ro4350b.ports.json"),
             "--roi-halo-um", "1000", "--out-scene", str(pcb_sc), "--quiet",
         ],
@@ -370,7 +370,7 @@ def main() -> int:
 
     palace_s2p: dict[str, Path] = {}
     palace_meta: dict[str, dict] = {}
-    palace_env = {**os.environ, "RUSTEMX_PALACE": palace_bin}
+    palace_env = {**os.environ, "RUSTEMS_PALACE": palace_bin}
 
     def solve_one_palace(spec: tuple[str, Path, float]) -> tuple[str, Path, dict, float]:
         key, sc_p, mscale = spec
@@ -395,13 +395,13 @@ def main() -> int:
             if isinstance(meta.get("out_snp"), str):
                 meta["out_snp"] = Path(meta["out_snp"]).name
         dt = time.perf_counter() - t0
-        emx_rows = load_s2p(evolved_dir / ({"lb": "L_b.s2p", "le": "L_e.s2p", "lc": "L_c.s2p", "bw": "bw.s2p", "pcb": "pcb.s2p"}[key]))
+        ems_rows = load_s2p(evolved_dir / ({"lb": "L_b.s2p", "le": "L_e.s2p", "lc": "L_c.s2p", "bw": "bw.s2p", "pcb": "pcb.s2p"}[key]))
         pal_rows = load_s2p(out_s2p)
-        e28 = min(emx_rows, key=lambda r: abs(r[0] - 28e9))[1]
+        e28 = min(ems_rows, key=lambda r: abs(r[0] - 28e9))[1]
         p28 = min(pal_rows, key=lambda r: abs(r[0] - 28e9))[1]
         meta["ds11_28ghz"] = round(abs(e28[0][0] - p28[0][0]), 4)
         meta["ds21_28ghz"] = round(abs(e28[1][0] - p28[1][0]), 4)
-        meta["emx_s21_mag_28ghz"] = round(abs(e28[1][0]), 4)
+        meta["ems_s21_mag_28ghz"] = round(abs(e28[1][0]), 4)
         meta["palace_s21_mag_28ghz"] = round(abs(p28[1][0]), 4)
         return key, out_s2p, meta, dt
 
@@ -410,12 +410,12 @@ def main() -> int:
             palace_s2p[key] = out_s2p
             palace_meta[key] = meta
             print(
-                f"  Palace Order-{args.order} [{key:3s}]: {dt:5.1f} s  @28GHz |S21| emx={meta['emx_s21_mag_28ghz']:.4f} "
+                f"  Palace Order-{args.order} [{key:3s}]: {dt:5.1f} s  @28GHz |S21| ems={meta['ems_s21_mag_28ghz']:.4f} "
                 f"pal={meta['palace_s21_mag_28ghz']:.4f}  dS11={meta['ds11_28ghz']:.4f}  dS21={meta['ds21_28ghz']:.4f}"
             )
 
-    # 3. Evaluate LNA in (A) RustEMX+RustSpice, (B) Palace+RustSpice, and (C) Palace+Black-Box ngspice-47!
-    print("=== [Signoff 3/4] Cross-Simulator Verification (RustEMX+RustSpice vs Palace+RustSpice vs Palace+ngspice-47) ===")
+    # 3. Evaluate LNA in (A) RustEMS+RustSpice, (B) Palace+RustSpice, and (C) Palace+Black-Box ngspice-47!
+    print("=== [Signoff 3/4] Cross-Simulator Verification (RustEMS+RustSpice vs Palace+RustSpice vs Palace+ngspice-47) ===")
 
     def write_rustspice_deck(path: Path, em_map: dict[str, Path]) -> None:
         path.write_text(f"""* IHP SG13G2 28 GHz LNA Signoff Deck (RustSpice)
@@ -470,14 +470,14 @@ Yconn_out conn_out_1 p2_src file="{conn_s2p}"
             "k_28ghz": float(sp["rollett_k"][0]),
         }
 
-    emx_map = {
+    ems_map = {
         "lb": evolved_dir / "L_b.s2p",
         "le": evolved_dir / "L_e.s2p",
         "lc": evolved_dir / "L_c.s2p",
         "bw": evolved_dir / "bw.s2p",
         "pcb": evolved_dir / "pcb.s2p",
     }
-    res_emx_rs = eval_rs("emx", emx_map)
+    res_ems_rs = eval_rs("ems", ems_map)
     res_pal_rs = eval_rs("pal", palace_s2p)
 
     # Build exact Twiss-synthesized Palace SPICE subcircuits for black-box ngspice-47 @ 28 GHz!
@@ -539,11 +539,11 @@ quit
     ng_res = subprocess.run([ngspice_bin, "-b", str(ng_deck)], check=True, capture_output=True, text=True)
     res_pal_ng = parse_ngspice_sp_output(ng_res.stdout)
 
-    # 4. Also verify broadband algebraic Hamiltonian Vector-Fitted SPICE subcircuit (`rustemx fit`) on evolved 21-pt L_c!
+    # 4. Also verify broadband algebraic Hamiltonian Vector-Fitted SPICE subcircuit (`rustems fit`) on evolved 21-pt L_c!
     print("=== [Signoff 4/4] Broadband Algebraic Hamiltonian Passive Vector-Fitted SPICE Macromodel Verification ===")
     vf_res = subprocess.run(
         [
-            rustemx_bin, "fit", str(evolved_dir / "L_c.s2p"),
+            rustems_bin, "fit", str(evolved_dir / "L_c.s2p"),
             "--out-spice", str(work_dir / "lc_evolved_vf.sp"),
             "--subckt", "EVOLVED_LC_VF", "--poles", "8", "--format", "json",
         ],
@@ -553,15 +553,15 @@ quit
     if isinstance(vf_payload.get("out_spice"), str):
         vf_payload["out_spice"] = Path(vf_payload["out_spice"]).name
 
-    print(f"  RustEMX  + RustSpice   @ 28 GHz: S21={res_emx_rs['s21_db']:6.2f} dB  S11={res_emx_rs['s11_db']:6.2f} dB  S22={res_emx_rs['s22_db']:6.2f} dB  NF={res_emx_rs['nf_db']:5.2f} dB")
+    print(f"  RustEMS  + RustSpice   @ 28 GHz: S21={res_ems_rs['s21_db']:6.2f} dB  S11={res_ems_rs['s11_db']:6.2f} dB  S22={res_ems_rs['s22_db']:6.2f} dB  NF={res_ems_rs['nf_db']:5.2f} dB")
     print(f"  Palace   + RustSpice   @ 28 GHz: S21={res_pal_rs['s21_db']:6.2f} dB  S11={res_pal_rs['s11_db']:6.2f} dB  S22={res_pal_rs['s22_db']:6.2f} dB  NF={res_pal_rs['nf_db']:5.2f} dB")
     print(f"  Palace   + ngspice-47  @ 28 GHz: S21={res_pal_ng['s21_db']:6.2f} dB  S11={res_pal_ng['s11_db']:6.2f} dB  S22={res_pal_ng['s22_db']:6.2f} dB  NF={res_pal_ng['nf_db']:5.2f} dB")
 
-    ds21_emx_vs_pal_ng = abs(res_emx_rs["s21_db"] - res_pal_ng["s21_db"])
-    dnf_emx_vs_pal_ng = abs(res_emx_rs["nf_db"] - res_pal_ng["nf_db"])
+    ds21_ems_vs_pal_ng = abs(res_ems_rs["s21_db"] - res_pal_ng["s21_db"])
+    dnf_ems_vs_pal_ng = abs(res_ems_rs["nf_db"] - res_pal_ng["nf_db"])
     ds21_rs_vs_ng = abs(res_pal_rs["s21_db"] - res_pal_ng["s21_db"])
     dnf_rs_vs_ng = abs(res_pal_rs["nf_db"] - res_pal_ng["nf_db"])
-    print(f"  DELTA (RustEMX+RustSpice vs Palace+ngspice-47): |dS21|={ds21_emx_vs_pal_ng:.3f} dB (<0.30), |dNF|={dnf_emx_vs_pal_ng:.3f} dB (<0.10)")
+    print(f"  DELTA (RustEMS+RustSpice vs Palace+ngspice-47): |dS21|={ds21_ems_vs_pal_ng:.3f} dB (<0.30), |dNF|={dnf_ems_vs_pal_ng:.3f} dB (<0.10)")
     print(f"  DELTA (Palace+RustSpice  vs Palace+ngspice-47): |dS21|={ds21_rs_vs_ng:.3f} dB, |dNF|={dnf_rs_vs_ng:.3f} dB")
 
     signoff_checks = {
@@ -569,12 +569,12 @@ quit
         "kicad_pcb_drc_zero": kicad_viol == 0 and kicad_unconn == 0,
         "palace_ngspice_s21_ge_16db": res_pal_ng["s21_db"] >= 16.0,
         "palace_ngspice_nf_lt_2p35db": res_pal_ng["nf_db"] < 2.35,
-        "delta_s21_lt_0p30db": ds21_emx_vs_pal_ng < 0.30,
-        "delta_nf_lt_0p10db": dnf_emx_vs_pal_ng < 0.10,
+        "delta_s21_lt_0p30db": ds21_ems_vs_pal_ng < 0.30,
+        "delta_nf_lt_0p10db": dnf_ems_vs_pal_ng < 0.10,
         "vf_hamiltonian_passive": bool(vf_payload.get("hamiltonian_passive", False)) and int(vf_payload.get("imag_eig_count", 1)) == 0,
     }
     receipt = {
-        "schema": "rustemx.phase5_signoff.v1",
+        "schema": "rustems.phase5_signoff.v1",
         "rsi": rsi_summary,
         "external_drc": {
             "klayout_ihp_sg13g2": ihp_drc,
@@ -583,11 +583,11 @@ quit
         },
         "palace_blocks": palace_meta,
         "lna_28ghz_comparison": {
-            "rustemx_plus_rustspice": res_emx_rs,
+            "rustems_plus_rustspice": res_ems_rs,
             "palace_plus_rustspice": res_pal_rs,
             "palace_plus_ngspice47": res_pal_ng,
-            "abs_delta_s21_emx_vs_palace_ngspice_db": round(ds21_emx_vs_pal_ng, 4),
-            "abs_delta_nf_emx_vs_palace_ngspice_db": round(dnf_emx_vs_pal_ng, 4),
+            "abs_delta_s21_ems_vs_palace_ngspice_db": round(ds21_ems_vs_pal_ng, 4),
+            "abs_delta_nf_ems_vs_palace_ngspice_db": round(dnf_ems_vs_pal_ng, 4),
             "abs_delta_s21_rustspice_vs_ngspice_db": round(ds21_rs_vs_ng, 4),
             "abs_delta_nf_rustspice_vs_ngspice_db": round(dnf_rs_vs_ng, 4),
         },

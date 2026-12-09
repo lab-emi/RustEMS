@@ -1,0 +1,24 @@
+[package]
+name = "rustems-frontends"
+description = "Pure-Rust GDSII/OASIS and KiCad .kicad_pcb frontends, port extraction, and format-preserving KiCad back-annotation for RustEMS"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+flate2.workspace = true
+rustems-geom.workspace = true
+rustems-stack.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

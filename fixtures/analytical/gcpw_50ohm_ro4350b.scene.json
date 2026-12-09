@@ -1,9 +1,9 @@
 {
-  "schema": "rustemx.scene.v1",
+  "schema": "rustems.scene.v1",
   "name": "gcpw_50ohm_ro4350b",
   "source": "synthetic",
   "stackup": {
-    "schema": "rustemx.stackup.v1",
+    "schema": "rustems.stackup.v1",
     "name": "ro4350b-2l",
     "domain": "pcb",
     "bottom_boundary": "perfect_electric_conductor",

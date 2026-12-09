@@ -1,9 +1,9 @@
 {
-  "schema": "rustemx.scene.v1",
+  "schema": "rustems.scene.v1",
   "name": "loop_1turn_octagonal",
   "source": "synthetic",
   "stackup": {
-    "schema": "rustemx.stackup.v1",
+    "schema": "rustems.stackup.v1",
     "name": "ihp-sg13g2",
     "domain": "ic",
     "bottom_boundary": "perfect_electric_conductor",

@@ -1,5 +1,5 @@
 {
-  "schema": "rustemx.rsi_summary.v1",
+  "schema": "rustems.rsi_summary.v1",
   "total_iterations": 106,
   "rsi_wall_s": 181.051,
   "ms_per_iter": 1708.03,

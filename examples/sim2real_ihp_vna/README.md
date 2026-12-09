@@ -1,6 +1,6 @@
-# Sim-to-Real 6-Parameter Stackup Calibration (`rustemx calibrate`)
+# Sim-to-Real 6-Parameter Stackup Calibration (`rustems calibrate`)
 
-Demonstrates closed-loop differentiable **Sim-to-Real** stackup & process-corner calibration using `rustemx calibrate` (bounded **L-BFGS-B** driven by `RustEMX`'s exact reciprocal adjoint sensitivities + train/holdout frequency split + Huber/L2 multi-frequency loss).
+Demonstrates closed-loop differentiable **Sim-to-Real** stackup & process-corner calibration using `rustems calibrate` (bounded **L-BFGS-B** driven by `RustEMS`'s exact reciprocal adjoint sensitivities + train/holdout frequency split + Huber/L2 multi-frequency loss).
 
 ## Problem Setup
 

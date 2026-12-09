@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2026 RustEDA contributors
-"""Deterministic generator for the RustEMX v0.2 Phase-Sensitive & Large-Scale Corpus (`fixtures/v02/`):
+"""Deterministic generator for the RustEMS v0.2 Phase-Sensitive & Large-Scale Corpus (`fixtures/v02/`):
   IC Passives (IHP SG13G2):
     1. ihp_ind_3turn_array.gds      (6-port 3x coupled octagonal inductor array + Metal1 guard rings)
     2. ihp_ind_2turn_sym.gds        (3-port center-tapped differential symmetric 2-turn inductor)
@@ -34,7 +34,7 @@ _uid_counter = 0
 def next_uuid() -> str:
     global _uid_counter
     _uid_counter += 1
-    return str(uuid.uuid5(uuid.NAMESPACE_DNS, f"rustemx-v02-{_uid_counter}"))
+    return str(uuid.uuid5(uuid.NAMESPACE_DNS, f"rustems-v02-{_uid_counter}"))
 
 
 def make_ic_port(name: str, pos_layer: str, x_nm: int, y_nm: int, w_nm: int,
@@ -132,7 +132,7 @@ def generate_v02_ic_fixtures() -> None:
         arr_texts.extend(ts)
         arr_ports.extend(pts)
     gf.write_gds(OUT_DIR / "ihp_ind_3turn_array.gds", "ihp_ind_3turn_array", arr_polys, arr_texts)
-    gf.write_json(OUT_DIR / "ihp_ind_3turn_array.ports.json", {"schema": "rustemx.ports.v1", "ports": arr_ports})
+    gf.write_json(OUT_DIR / "ihp_ind_3turn_array.ports.json", {"schema": "rustems.ports.v1", "ports": arr_ports})
 
     # Also emit a 2-inductor subset (`ihp_ind_2x_crosstalk.gds`) for fast exact Palace Order-2 crosstalk reference
     ct_polys, ct_texts, ct_ports = [], [], []
@@ -142,7 +142,7 @@ def generate_v02_ic_fixtures() -> None:
         ct_texts.extend(ts)
         ct_ports.extend(pts)
     gf.write_gds(OUT_DIR / "ihp_ind_2x_crosstalk.gds", "ihp_ind_2x_crosstalk", ct_polys, ct_texts)
-    gf.write_json(OUT_DIR / "ihp_ind_2x_crosstalk.ports.json", {"schema": "rustemx.ports.v1", "ports": ct_ports})
+    gf.write_json(OUT_DIR / "ihp_ind_2x_crosstalk.ports.json", {"schema": "rustems.ports.v1", "ports": ct_ports})
 
     # ------------------------------------------------------------------
     # 2. ihp_ind_2turn_sym: Center-tapped differential symmetric 2-turn octagonal inductor (3-port)
@@ -240,7 +240,7 @@ def generate_v02_ic_fixtures() -> None:
     ]
     gf.write_gds(OUT_DIR / "ihp_ind_2turn_sym.gds", "ihp_ind_2turn_sym", polys_sym, texts_sym)
     gf.write_json(OUT_DIR / "ihp_ind_2turn_sym.ports.json", {
-        "schema": "rustemx.ports.v1",
+        "schema": "rustems.ports.v1",
         "ports": [
             make_ic_port("P1", "TopMetal2", x_p1_s, y_p_sym, 8000, 270.0),
             make_ic_port("P2", "TopMetal2", x_p2_s, y_p_sym, 8000, 270.0),
@@ -259,7 +259,7 @@ def generate_v02_ic_fixtures() -> None:
     texts_ms = [(L_TM2, 1, 0, 0, "P1"), (L_TM2, 1, 500000, 0, "P2")]
     gf.write_gds(OUT_DIR / "ihp_tline_ms_50ohm.gds", "ihp_tline_ms_50ohm", polys_ms, texts_ms)
     gf.write_json(OUT_DIR / "ihp_tline_ms_50ohm.ports.json", {
-        "schema": "rustemx.ports.v1",
+        "schema": "rustems.ports.v1",
         "ports": [
             make_ic_port("P1", "TopMetal2", 0, 0, 18000, 180.0),
             make_ic_port("P2", "TopMetal2", 500000, 0, 18000, 0.0),
@@ -281,7 +281,7 @@ def generate_v02_pcb_fixtures() -> list[Path]:
     y_t, y_b = 2.15, 3.85
     x_p_l, x_p_r = 1.00, 6.65
     w50, w35 = 0.52, 0.88
-    b_coupler = f"""(kicad_pcb (version 20240108) (generator "rustemx_v02_gen") (generator_version "0.2")
+    b_coupler = f"""(kicad_pcb (version 20240108) (generator "rustems_v02_gen") (generator_version "0.2")
   (general (thickness 0.324))
   (paper "A4")
 {gf.kicad_layers_2l()}
@@ -313,7 +313,7 @@ def generate_v02_pcb_fixtures() -> list[Path]:
     p_coupler.write_text(b_coupler)
     boards.append(p_coupler)
     gf.write_json(OUT_DIR / "kicad_28ghz_branchline_coupler.ports.json", {
-        "schema": "rustemx.ports.v1",
+        "schema": "rustems.ports.v1",
         "ports": [
             {"name": "P1_IN", "kind": "edge", "z0_ohm": 50.0,
              "positive": {"mode": "kicad_pad", "footprint": "J1", "pad": "1", "direction_deg": 180.0}},
@@ -349,7 +349,7 @@ def generate_v02_pcb_fixtures() -> list[Path]:
     x4 = x3 + l_sec       # 6.84
     x_out = x4 + 1.40     # 8.24
 
-    b_bpf = f"""(kicad_pcb (version 20240108) (generator "rustemx_v02_gen") (generator_version "0.2")
+    b_bpf = f"""(kicad_pcb (version 20240108) (generator "rustems_v02_gen") (generator_version "0.2")
   (general (thickness 0.324))
   (paper "A4")
 {gf.kicad_layers_2l()}
@@ -380,7 +380,7 @@ def generate_v02_pcb_fixtures() -> list[Path]:
     p_bpf.write_text(b_bpf)
     boards.append(p_bpf)
     gf.write_json(OUT_DIR / "kicad_28ghz_coupled_bpf.ports.json", {
-        "schema": "rustemx.ports.v1",
+        "schema": "rustems.ports.v1",
         "ports": [
             {"name": "P1_IN", "kind": "edge", "z0_ohm": 50.0,
              "positive": {"mode": "kicad_pad", "footprint": "J1", "pad": "1", "direction_deg": 180.0}},
@@ -399,7 +399,7 @@ def generate_v02_pcb_fixtures() -> list[Path]:
             gnd_vias_dv.append(
                 f'  (via (at {vx:.4f} {vy:.4f}) (size 0.6000) (drill 0.3000) (layers "F.Cu" "B.Cu") (net 1) (uuid "{next_uuid()}"))'
             )
-    b_dv = f"""(kicad_pcb (version 20240108) (generator "rustemx_v02_gen") (generator_version "0.2")
+    b_dv = f"""(kicad_pcb (version 20240108) (generator "rustems_v02_gen") (generator_version "0.2")
   (general (thickness 1.156))
   (paper "A4")
 {gf.kicad_layers_4l()}
@@ -432,7 +432,7 @@ def generate_v02_pcb_fixtures() -> list[Path]:
     p_dv.write_text(b_dv)
     boards.append(p_dv)
     gf.write_json(OUT_DIR / "kicad_4l_diff_via_pair.ports.json", {
-        "schema": "rustemx.ports.v1",
+        "schema": "rustems.ports.v1",
         "ports": [
             {"name": "P1_TOP_P", "kind": "edge", "z0_ohm": 50.0,
              "positive": {"mode": "kicad_pad", "footprint": "J1", "pad": "1", "direction_deg": 180.0}},
@@ -498,7 +498,7 @@ def generate_v02_pcb_fixtures() -> list[Path]:
                 f'  (via (at {vx:.4f} {vy:.4f}) (size 0.6000) (drill 0.3000) (layers "F.Cu" "B.Cu") (net 1) (uuid "{next_uuid()}"))'
             )
 
-    b_serdes = f"""(kicad_pcb (version 20240108) (generator "rustemx_v02_gen") (generator_version "0.2")
+    b_serdes = f"""(kicad_pcb (version 20240108) (generator "rustems_v02_gen") (generator_version "0.2")
   (general (thickness 1.156))
   (paper "A4")
 {gf.kicad_layers_4l()}
@@ -520,7 +520,7 @@ def generate_v02_pcb_fixtures() -> list[Path]:
     p_serdes.write_text(b_serdes)
     boards.append(p_serdes)
     gf.write_json(OUT_DIR / "kicad_4l_quad_serdes_bus.ports.json", {
-        "schema": "rustemx.ports.v1",
+        "schema": "rustems.ports.v1",
         "ports": ports_serdes,
     })
 

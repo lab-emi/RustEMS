@@ -7,7 +7,7 @@ Generates:
 1. IHP SG13G2 on-chip Manhattan spiral inductors (`TopMetal2` 134/0 + `TopMetal1` 126/0 +
    exact 0.90x0.90 um `TopVia2` 133/0 arrays) snapped to the 5 nm foundry grid and verified
    DRC-clean by black-box KLayout (`ihp-sg13g2.drc`).
-2. 3D JEDEC gold bondwire arches (`rustemx.scene.v1`) connecting PCB F.Cu pad -> IC TopMetal2 pad.
+2. 3D JEDEC gold bondwire arches (`rustems.scene.v1`) connecting PCB F.Cu pad -> IC TopMetal2 pad.
 3. Native 4-layer Rogers RO4350B/RO4450F KiCad PCB launch (`lna_launch_ro4350b.kicad_pcb`)
    verified DRC-clean (`0` violations, `0` unconnected) by black-box `kicad-cli pcb drc`.
 """
@@ -238,7 +238,7 @@ def generate_ihp_inductor(
     write_gds(out_gds, name, shapes)
 
     ports_doc = {
-        "schema": "rustemx.ports.v1",
+        "schema": "rustems.ports.v1",
         "ports": [
             {
                 "name": "P1",
@@ -300,7 +300,7 @@ def generate_bondwire_scene(
     loop_height_um: float = 110.0,
     wire_diameter_um: float = 25.0,
 ) -> dict:
-    """Generate a canonical 3D JEDEC gold bondwire arch scene (`rustemx.scene.v1`) over RO4350B."""
+    """Generate a canonical 3D JEDEC gold bondwire arch scene (`rustems.scene.v1`) over RO4350B."""
     ref = json.loads(base_stackup_scene.read_text())
     stack = ref["stackup"]
     span_nm = int(round(span_um * 1000.0))
@@ -312,7 +312,7 @@ def generate_bondwire_scene(
     x1 = -span_nm // 2
     x2 = span_nm // 2
     scene = {
-        "schema": "rustemx.scene.v1",
+        "schema": "rustems.scene.v1",
         "name": "jedec_bondwire_28ghz",
         "source": "synthetic",
         "stackup": stack,
@@ -435,7 +435,7 @@ def generate_kicad_pcb_launch(
     by0, by1 = ym - 2.4, ym + 2.4
     bx0, bx1 = x0 - 1.1, x1 + 1.1
 
-    # KiCad segment centerline runs [x0, x1] (`rustemx` imports square-ended rectangle [x0, x1]!).
+    # KiCad segment centerline runs [x0, x1] (`rustems` imports square-ended rectangle [x0, x1]!).
     # J1/J2 SMD pads sit strictly inside [x0, x1] with edges flush at x0 and x1 (zero stub overhang!).
     seg_x0 = x0
     seg_x1 = x1
@@ -482,7 +482,7 @@ def generate_kicad_pcb_launch(
 
     pcb = f'''(kicad_pcb
   (version 20241229)
-  (generator "rustemx-lna-rsi")
+  (generator "rustems-lna-rsi")
   (generator_version "0.1")
   (general (thickness 1.156) (legacy_teardrops no))
   (paper "A4")
@@ -543,7 +543,7 @@ def generate_kicad_pcb_launch(
     out_pcb.write_text(pcb)
     if out_ports is not None:
         ports_doc = {
-            "schema": "rustemx.ports.v1",
+            "schema": "rustems.ports.v1",
             "ports": [
                 {
                     "name": "P1_292MM",

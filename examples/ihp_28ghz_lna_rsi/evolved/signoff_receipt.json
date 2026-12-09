@@ -1,7 +1,7 @@
 {
-  "schema": "rustemx.phase5_signoff.v1",
+  "schema": "rustems.phase5_signoff.v1",
   "rsi": {
-    "schema": "rustemx.rsi_summary.v1",
+    "schema": "rustems.rsi_summary.v1",
     "total_iterations": 106,
     "rsi_wall_s": 181.051,
     "ms_per_iter": 1708.03,
@@ -136,7 +136,7 @@
       "out_snp": "lb.palace.s2p",
       "ds11_28ghz": 0.0033,
       "ds21_28ghz": 0.0015,
-      "emx_s21_mag_28ghz": 0.7939,
+      "ems_s21_mag_28ghz": 0.7939,
       "palace_s21_mag_28ghz": 0.7946
     },
     "le": {
@@ -156,7 +156,7 @@
       "out_snp": "le.palace.s2p",
       "ds11_28ghz": 0.0048,
       "ds21_28ghz": 0.0007,
-      "emx_s21_mag_28ghz": 0.99,
+      "ems_s21_mag_28ghz": 0.99,
       "palace_s21_mag_28ghz": 0.9895
     },
     "lc": {
@@ -176,13 +176,13 @@
       "out_snp": "lc.palace.s2p",
       "ds11_28ghz": 0.0036,
       "ds21_28ghz": 0.0006,
-      "emx_s21_mag_28ghz": 0.9077,
+      "ems_s21_mag_28ghz": 0.9077,
       "palace_s21_mag_28ghz": 0.9081
     },
     "bw": {
       "ds11_28ghz": 0.0789,
       "ds21_28ghz": 0.0618,
-      "emx_s21_mag_28ghz": 0.9661,
+      "ems_s21_mag_28ghz": 0.9661,
       "palace_s21_mag_28ghz": 0.9469,
       "scene": "jedec_bondwire_28ghz",
       "referee": "aws-palace",
@@ -199,7 +199,7 @@
     "pcb": {
       "ds11_28ghz": 0.0161,
       "ds21_28ghz": 0.0219,
-      "emx_s21_mag_28ghz": 0.9757,
+      "ems_s21_mag_28ghz": 0.9757,
       "palace_s21_mag_28ghz": 0.9745,
       "scene": "lna_launch_ro4350b",
       "referee": "aws-palace",
@@ -215,7 +215,7 @@
     }
   },
   "lna_28ghz_comparison": {
-    "rustemx_plus_rustspice": {
+    "rustems_plus_rustspice": {
       "s11_db": -36.4493918030798,
       "s12_db": -51.52843560386846,
       "s21_db": 17.19248077510825,
@@ -241,8 +241,8 @@
       "nf_db": 2.231812,
       "nf_min_db": 2.092393
     },
-    "abs_delta_s21_emx_vs_palace_ngspice_db": 0.1063,
-    "abs_delta_nf_emx_vs_palace_ngspice_db": 0.0583,
+    "abs_delta_s21_ems_vs_palace_ngspice_db": 0.1063,
+    "abs_delta_nf_ems_vs_palace_ngspice_db": 0.0583,
     "abs_delta_s21_rustspice_vs_ngspice_db": 0.0126,
     "abs_delta_nf_rustspice_vs_ngspice_db": 0.0
   },

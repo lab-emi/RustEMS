@@ -1,5 +1,5 @@
 {
-  "schema": "rustemx.sim2real_calibrate_receipt.v1",
+  "schema": "rustems.sim2real_calibrate_receipt.v1",
   "device": {
     "requested": "auto",
     "resolved": "cpu",

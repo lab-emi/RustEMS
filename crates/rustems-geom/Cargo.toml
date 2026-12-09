@@ -1,0 +1,19 @@
+[package]
+name = "rustems-geom"
+description = "Unified layered-medium integer-nm geometry IR, bondwires, conformal RWG/PEEC meshing, ROI cropping, and shape derivatives for RustEMS"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+rustems-stack.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

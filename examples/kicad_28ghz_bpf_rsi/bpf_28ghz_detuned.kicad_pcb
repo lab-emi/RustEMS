@@ -48,7 +48,7 @@
 	(net 4 "RES2")
 	(net 5 "RES3")
 	(net 6 "RF_OUT")
-	(footprint "RustEMX:RF_Pad"
+	(footprint "RustEMS:RF_Pad"
 		(layer "F.Cu")
 		(uuid "22222222-2800-4000-8000-000000000001")
 		(at 0.80000 1.80000)
@@ -74,7 +74,7 @@
 			(uuid "22222222-2800-4000-8000-000000000002")
 		)
 	)
-	(footprint "RustEMX:RF_Pad"
+	(footprint "RustEMS:RF_Pad"
 		(layer "F.Cu")
 		(uuid "22222222-2800-4000-8000-000000000003")
 		(at 9.00000 5.00000)

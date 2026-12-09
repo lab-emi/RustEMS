@@ -1,6 +1,6 @@
 (kicad_pcb
   (version 20241229)
-  (generator "rustemx-lna-rsi")
+  (generator "rustems-lna-rsi")
   (generator_version "0.1")
   (general (thickness 1.156) (legacy_teardrops no))
   (paper "A4")

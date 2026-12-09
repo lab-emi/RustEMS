@@ -11,11 +11,11 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[3]
-MOD = ROOT / "modules/RustEMX"
-BIN = ROOT / ".work/target/RustEMX/release/rustemx"
-REF_DIR = ROOT / ".work/rustemx-referee"
+MOD = ROOT / "modules/RustEMS"
+BIN = ROOT / ".work/target/RustEMS/release/rustems"
+REF_DIR = ROOT / ".work/rustems-referee"
 OUT_DIR = ROOT / ".work/tmp/phase2"
-GATE_PATH = ROOT / ".work/rustemx-gates/phase2.json"
+GATE_PATH = ROOT / ".work/rustems-gates/phase2.json"
 
 
 def parse_snp(path: Path, n_ports: int) -> tuple[list[float], list[list[list[complex]]]]:
@@ -104,7 +104,7 @@ def extract_inductor_metrics(freqs: list[float], mats: list[list[list[complex]]]
     }
 
 
-def run_rustemx_solve(src: Path, out_snp: Path, f0: float, f1: float, pts: int,
+def run_rustems_solve(src: Path, out_snp: Path, f0: float, f1: float, pts: int,
                       stackup: str | None = None, ports: Path | None = None,
                       threads: int = 0, extra: list[str] | None = None) -> tuple[dict, float]:
     cmd = [
@@ -129,13 +129,13 @@ def run_rustemx_solve(src: Path, out_snp: Path, f0: float, f1: float, pts: int,
     res = subprocess.run(cmd, capture_output=True, text=True, check=False)
     wall_ms = (time.perf_counter() - t0) * 1e3
     if res.returncode not in (0, 1):
-        raise RuntimeError(f"rustemx solve failed (rc={res.returncode}): {res.stderr}\n{res.stdout}")
+        raise RuntimeError(f"rustems solve failed (rc={res.returncode}): {res.stderr}\n{res.stdout}")
     return json.loads(res.stdout), wall_ms
 
 
 def main() -> int:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    palace_gate = json.loads((ROOT / ".work/rustemx-gates/phase0_referee.json").read_text())
+    palace_gate = json.loads((ROOT / ".work/rustems-gates/phase0_referee.json").read_text())
     report: dict = {"schema": "rusteda.v1", "phase": "phase2_peec", "cases": {}}
 
     ic_cases = [
@@ -150,13 +150,13 @@ def main() -> int:
         f_ref, m_ref = parse_snp(ref_snp, n_ports)
         f0, f1, pts = f_ref[0] / 1e9, f_ref[-1] / 1e9, len(f_ref)
         out_snp = OUT_DIR / f"{name}.peec.s{n_ports}p"
-        env, wall_ms = run_rustemx_solve(
+        env, wall_ms = run_rustems_solve(
             gds_path, out_snp, f0, f1, pts, stackup="ihp-sg13g2", ports=ports_path
         )
-        f_emx, m_emx = parse_snp(out_snp, n_ports)
+        f_ems, m_ems = parse_snp(out_snp, n_ports)
         max_s_err_20g = 0.0
         max_s_err_all = 0.0
-        for f, me, mr in zip(f_emx, m_emx, m_ref):
+        for f, me, mr in zip(f_ems, m_ems, m_ref):
             err = max(abs(me[r][c] - mr[r][c]) for r in range(n_ports) for c in range(n_ports))
             max_s_err_all = max(max_s_err_all, err)
             if f <= 20.1e9:
@@ -170,20 +170,20 @@ def main() -> int:
             "max_s_err_all": round(max_s_err_all, 5),
         }
         if n_ports == 2 and "ind" in name:
-            me_ind = extract_inductor_metrics(f_emx, m_emx)
+            me_ind = extract_inductor_metrics(f_ems, m_ems)
             mr_ind = extract_inductor_metrics(f_ref, m_ref)
             l_err = abs(me_ind["l_1ghz_nh"] - mr_ind["l_1ghz_nh"]) / abs(mr_ind["l_1ghz_nh"])
             q_err = abs(me_ind["q_peak"] - mr_ind["q_peak"]) / max(abs(mr_ind["q_peak"]), 1e-6)
             rec.update({
-                "emx_L_nh": round(me_ind["l_1ghz_nh"], 4),
+                "ems_L_nh": round(me_ind["l_1ghz_nh"], 4),
                 "palace_L_nh": round(mr_ind["l_1ghz_nh"], 4),
                 "L_rel_err_pct": round(100.0 * l_err, 2),
-                "emx_R_ohm": round(me_ind["r_1ghz_ohm"], 4),
+                "ems_R_ohm": round(me_ind["r_1ghz_ohm"], 4),
                 "palace_R_ohm": round(mr_ind["r_1ghz_ohm"], 4),
-                "emx_Q_peak": round(me_ind["q_peak"], 2),
+                "ems_Q_peak": round(me_ind["q_peak"], 2),
                 "palace_Q_peak": round(mr_ind["q_peak"], 2),
                 "Q_rel_err_pct": round(100.0 * q_err, 2),
-                "emx_SRF_ghz": None if me_ind["srf_ghz"] is None else round(me_ind["srf_ghz"], 2),
+                "ems_SRF_ghz": None if me_ind["srf_ghz"] is None else round(me_ind["srf_ghz"], 2),
                 "palace_SRF_ghz": None if mr_ind["srf_ghz"] is None else round(mr_ind["srf_ghz"], 2),
             })
             if me_ind["srf_ghz"] and mr_ind["srf_ghz"]:
@@ -198,7 +198,7 @@ def main() -> int:
                 # Simple k from S14 coupling peak
                 s14_peak = max(abs(m[0][3]) for m in mats)
                 return {"s14_peak": round(s14_peak, 4)}
-            rec["emx_xfmr"] = xfmr_stats(f_emx, m_emx)
+            rec["ems_xfmr"] = xfmr_stats(f_ems, m_ems)
             rec["palace_xfmr"] = xfmr_stats(f_ref, m_ref)
 
         pal_t = palace_gate["cases"][name].get("total_wall_s")
@@ -212,7 +212,7 @@ def main() -> int:
     times_30 = {}
     for nt in (1, 4, 12):
         out_det = OUT_DIR / f"ihp_ind_3turn_30pts_{nt}t.s2p"
-        env_d, w_ms = run_rustemx_solve(
+        env_d, w_ms = run_rustems_solve(
             REF_DIR / "ihp_ind_3turn_oct.scene.json", out_det, 1.0, 30.0, 30, threads=nt
         )
         hashes[f"{nt}T"] = hashlib.sha256(out_det.read_bytes()).hexdigest()

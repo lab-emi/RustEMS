@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2026 RustEDA contributors
-"""Quiet-host Apple M6 same-host benchmark campaign for RustEMX.
+"""Quiet-host Apple M6 same-host benchmark campaign for RustEMS.
 
 Measures 3-rep median wall times, peak RSS, physical invariants, accuracy vs
 black-box AWS Palace 3D FEM, 1T/4T/12T SHA-256 determinism, `--device auto` vs
@@ -23,13 +23,13 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
-MOD = ROOT / "modules" / "RustEMX"
+MOD = ROOT / "modules" / "RustEMS"
 FIX = MOD / "fixtures"
 EVOLVED = MOD / "examples" / "ihp_28ghz_lna_rsi" / "evolved"
-REF_DIR = ROOT / ".work" / "rustemx-referee"
-GATES_DIR = ROOT / ".work" / "rustemx-gates"
+REF_DIR = ROOT / ".work" / "rustems-referee"
+GATES_DIR = ROOT / ".work" / "rustems-gates"
 TMP_DIR = ROOT / ".work" / "tmp" / "m6_bench"
-EMX_BIN = str(ROOT / ".work" / "target" / "RustEMX" / "release" / "rustemx")
+EMS_BIN = str(ROOT / ".work" / "target" / "RustEMS" / "release" / "rustems")
 
 
 def sha256_file(p: Path) -> str:
@@ -112,7 +112,7 @@ def main() -> int:
     for name, gds, ports, tier, f0, f1, npts, ref_snp, pal_s in ic_specs:
         out_snp = TMP_DIR / f"{name}.snp"
         wall_ms, env = run_timed([
-            EMX_BIN, "solve", str(gds), "--stackup", "ihp-sg13g2", "--ports", str(ports),
+            EMS_BIN, "solve", str(gds), "--stackup", "ihp-sg13g2", "--ports", str(ports),
             "--tier", tier, "--f-start-ghz", str(f0), "--f-stop-ghz", str(f1), "--points", str(npts),
             "--out", str(out_snp), "--format", "json", "--timing",
         ])
@@ -125,7 +125,7 @@ def main() -> int:
             "points": npts,
             "num_nodes": pl["num_nodes"],
             "num_branches": pl["num_branches"],
-            "rustemx_wall_ms": wall_ms,
+            "rustems_wall_ms": wall_ms,
             "gpu_used": dev["gpu_used"],
             "gpu_attribution": dev["gpu_kernel_attribution"],
             "invariants_passed": pl["invariants"]["passed"],
@@ -151,7 +151,7 @@ def main() -> int:
     ]
     for name, inp, ports, stackup, halo, pmeta in pal_ord2_blocks:
         out_snp = TMP_DIR / f"{name}.s2p"
-        cmd = [EMX_BIN, "solve", str(inp), "--tier", "full-wave", "--f-start-ghz", "1", "--f-stop-ghz", "55",
+        cmd = [EMS_BIN, "solve", str(inp), "--tier", "full-wave", "--f-start-ghz", "1", "--f-stop-ghz", "55",
                "--points", "3", "--out", str(out_snp), "--format", "json", "--timing"]
         if stackup:
             cmd.extend(["--stackup", stackup])
@@ -170,7 +170,7 @@ def main() -> int:
             "points": 3,
             "num_nodes": pl["num_nodes"],
             "num_branches": pl["num_branches"],
-            "rustemx_wall_ms": wall_ms,
+            "rustems_wall_ms": wall_ms,
             "palace_order2_wall_s": round(pal_s, 2),
             "speedup_vs_palace_order2": round((pal_s * 1000.0) / wall_ms, 1),
             "ds11_28ghz": pmeta["ds11_28ghz"],
@@ -184,7 +184,7 @@ def main() -> int:
     # 3. PCB Full-Wave + AFS + Apple M6 Metal GPU Acceleration (gcpw_50ohm_ro4350b Nb=2,133)
     afs_out = TMP_DIR / "ms_afs201.s2p"
     afs_ms, afs_env = run_timed([
-        EMX_BIN, "solve", str(FIX / "analytical/microstrip_50ohm_ro4350b.scene.json"),
+        EMS_BIN, "solve", str(FIX / "analytical/microstrip_50ohm_ro4350b.scene.json"),
         "--tier", "full-wave", "--f-start-ghz", "1", "--f-stop-ghz", "40", "--points", "201",
         "--afs", "--out", str(afs_out), "--format", "json", "--timing",
     ])
@@ -197,7 +197,7 @@ def main() -> int:
         "actual_freq_solves": afs_pl["actual_freq_solves"],
         "num_nodes": afs_pl["num_nodes"],
         "num_branches": afs_pl["num_branches"],
-        "rustemx_wall_ms": afs_ms,
+        "rustems_wall_ms": afs_ms,
         "gpu_used": afs_dev["gpu_used"],
         "gpu_attribution": afs_dev["gpu_kernel_attribution"],
         "invariants_passed": afs_pl["invariants"]["passed"],
@@ -206,7 +206,7 @@ def main() -> int:
 
     gcpw_9pt_out = TMP_DIR / "gcpw_9pt.s2p"
     gcpw_9pt_ms, gcpw_9pt_env = run_timed([
-        EMX_BIN, "solve", str(FIX / "analytical/gcpw_50ohm_ro4350b.scene.json"),
+        EMS_BIN, "solve", str(FIX / "analytical/gcpw_50ohm_ro4350b.scene.json"),
         "--tier", "full-wave", "--device", "auto", "--f-start-ghz", "1", "--f-stop-ghz", "40", "--points", "9",
         "--out", str(gcpw_9pt_out), "--format", "json", "--timing",
     ])
@@ -218,7 +218,7 @@ def main() -> int:
         "points": 9,
         "num_nodes": gcpw_9pt_env["payload"]["num_nodes"],
         "num_branches": gcpw_9pt_env["payload"]["num_branches"],
-        "rustemx_wall_ms": gcpw_9pt_ms,
+        "rustems_wall_ms": gcpw_9pt_ms,
         "palace_order2_wall_s": round(pal_gcpw_s, 2),
         "speedup_vs_palace_order2": round((pal_gcpw_s * 1000.0) / gcpw_9pt_ms, 1),
         "gpu_used": gcpw_9pt_env["device"]["gpu_used"],
@@ -230,12 +230,12 @@ def main() -> int:
     gcpw_cpu_out = TMP_DIR / "gcpw_cpu_1pt.s2p"
     gcpw_gpu_out = TMP_DIR / "gcpw_metal_1pt.s2p"
     gcpw_cpu_ms, _ = run_timed([
-        EMX_BIN, "solve", str(FIX / "analytical/gcpw_50ohm_ro4350b.scene.json"),
+        EMS_BIN, "solve", str(FIX / "analytical/gcpw_50ohm_ro4350b.scene.json"),
         "--tier", "full-wave", "--device", "cpu", "--f-start-ghz", "40", "--f-stop-ghz", "40", "--points", "1",
         "--out", str(gcpw_cpu_out), "--format", "json", "--timing",
     ])
     gcpw_gpu_ms, gcpw_gpu_env = run_timed([
-        EMX_BIN, "solve", str(FIX / "analytical/gcpw_50ohm_ro4350b.scene.json"),
+        EMS_BIN, "solve", str(FIX / "analytical/gcpw_50ohm_ro4350b.scene.json"),
         "--tier", "full-wave", "--device", "metal", "--gpu-crossover", "768",
         "--f-start-ghz", "40", "--f-stop-ghz", "40", "--points", "1",
         "--out", str(gcpw_gpu_out), "--format", "json", "--timing",
@@ -266,7 +266,7 @@ def main() -> int:
                          ("12T_cpu", ["--threads", "12", "--device", "cpu"])]:
         p_out = TMP_DIR / f"det_{label}.s2p"
         w_ms, _ = run_timed([
-            EMX_BIN, "solve", str(FIX / "ic/ihp_ind_1turn_oct.gds"),
+            EMS_BIN, "solve", str(FIX / "ic/ihp_ind_1turn_oct.gds"),
             "--stackup", "ihp-sg13g2", "--ports", str(FIX / "ic/ihp_ind_1turn_oct.ports.json"),
             "--tier", "peec", "--f-start-ghz", "1", "--f-stop-ghz", "30", "--points", "30",
             "--out", str(p_out), "--format", "json", *extra,
@@ -277,7 +277,7 @@ def main() -> int:
     print(f"  [DET] 1T==4T==12T==cpu bit_exact={bit_exact} | times={det_times}")
 
     receipt = {
-        "schema": "rustemx.apple-m6-benchmark.v1",
+        "schema": "rustems.apple-m6-benchmark.v1",
         "date": "2026-12-07",
         "host": {
             "cpu": cpu_brand,
@@ -317,11 +317,11 @@ def main() -> int:
                 "s22_db": phase5["rsi"]["baseline"]["s22_db"],
                 "nf_db": phase5["rsi"]["baseline"]["nf_db"],
             },
-            "evolved_rustemx_rustspice_28ghz": phase5["lna_28ghz_comparison"]["rustemx_plus_rustspice"],
+            "evolved_rustems_rustspice_28ghz": phase5["lna_28ghz_comparison"]["rustems_plus_rustspice"],
             "evolved_palace_rustspice_28ghz": phase5["lna_28ghz_comparison"]["palace_plus_rustspice"],
             "evolved_palace_ngspice47_28ghz": phase5["lna_28ghz_comparison"]["palace_plus_ngspice47"],
-            "abs_delta_s21_emx_vs_palace_ngspice_db": phase5["lna_28ghz_comparison"]["abs_delta_s21_emx_vs_palace_ngspice_db"],
-            "abs_delta_nf_emx_vs_palace_ngspice_db": phase5["lna_28ghz_comparison"]["abs_delta_nf_emx_vs_palace_ngspice_db"],
+            "abs_delta_s21_ems_vs_palace_ngspice_db": phase5["lna_28ghz_comparison"]["abs_delta_s21_ems_vs_palace_ngspice_db"],
+            "abs_delta_nf_ems_vs_palace_ngspice_db": phase5["lna_28ghz_comparison"]["abs_delta_nf_ems_vs_palace_ngspice_db"],
             "abs_delta_s21_rustspice_vs_ngspice_db": phase5["lna_28ghz_comparison"]["abs_delta_s21_rustspice_vs_ngspice_db"],
             "abs_delta_nf_rustspice_vs_ngspice_db": phase5["lna_28ghz_comparison"]["abs_delta_nf_rustspice_vs_ngspice_db"],
             "klayout_ihp_drc_total": sum(phase5["external_drc"]["klayout_ihp_sg13g2"].values()),
@@ -332,7 +332,7 @@ def main() -> int:
     }
 
     for out_p in [
-        ROOT / "docs/benchmarks/rustemx-apple-m6-20261207.json",
+        ROOT / "docs/benchmarks/rustems-apple-m6-20261207.json",
         MOD / "benchmarks/apple_m6_results.json",
     ]:
         out_p.parent.mkdir(parents=True, exist_ok=True)

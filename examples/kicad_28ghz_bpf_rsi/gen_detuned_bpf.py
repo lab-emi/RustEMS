@@ -9,7 +9,7 @@ from pathlib import Path
 
 THIS_DIR = Path(__file__).resolve().parent
 
-# Deterministic UUIDs for surgical `rustemx backannotate` (`SetSegmentGeometry` / `SetFootprintPos`)
+# Deterministic UUIDs for surgical `rustems backannotate` (`SetSegmentGeometry` / `SetFootprintPos`)
 UUIDS = {
     "feed_in": "11111111-2800-4000-8000-000000000001",
     "c0":      "11111111-2800-4000-8000-000000000002",
@@ -78,7 +78,7 @@ def compute_layout(p: dict[str, float]) -> dict:
 
 
 def make_backannotate_ops(p: dict[str, float]) -> list[dict]:
-    """Emit exact `KicadEditOp` list for `rustemx backannotate`."""
+    """Emit exact `KicadEditOp` list for `rustems backannotate`."""
     lay = compute_layout(p)
     ops: list[dict] = []
     for key, net, x0, y0, x1, y1, w in lay["segments"]:
@@ -170,7 +170,7 @@ def render_kicad_pcb(p: dict[str, float]) -> str:
 \t(net 4 "RES2")
 \t(net 5 "RES3")
 \t(net 6 "RF_OUT")
-\t(footprint "RustEMX:RF_Pad"
+\t(footprint "RustEMS:RF_Pad"
 \t\t(layer "F.Cu")
 \t\t(uuid "{UUIDS['j1_fp']}")
 \t\t(at {j1x:.5f} {j1y:.5f})
@@ -196,7 +196,7 @@ def render_kicad_pcb(p: dict[str, float]) -> str:
 \t\t\t(uuid "{UUIDS['j1_pad']}")
 \t\t)
 \t)
-\t(footprint "RustEMX:RF_Pad"
+\t(footprint "RustEMS:RF_Pad"
 \t\t(layer "F.Cu")
 \t\t(uuid "{UUIDS['j2_fp']}")
 \t\t(at {j2x:.5f} {j2y:.5f})
@@ -279,7 +279,7 @@ def write_rf_kicad_pro(path: Path) -> None:
 
 def write_ports_json(path: Path) -> None:
     path.write_text(json.dumps({
-        "schema": "rustemx.ports.v1",
+        "schema": "rustems.ports.v1",
         "ports": [
             {
                 "name": "P1_IN",

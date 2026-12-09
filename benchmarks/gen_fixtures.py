@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2026 RustEDA contributors
-"""Deterministic generator for the RustEMX Phase 0/1 golden benchmark corpus:
+"""Deterministic generator for the RustEMS Phase 0/1 golden benchmark corpus:
   - fixtures/stackups/*.json (all 6 embedded IC & PCB stackups)
   - fixtures/analytical/*.scene.json (5 closed-form analytical fixtures)
   - fixtures/ic/*.gds + ihp_bondwire_pad.scene.json (6 IHP SG13G2 passives + bondwire)
@@ -125,11 +125,11 @@ def octagonal_ring_segments(radius_nm: float, w_nm: float, gap_bottom_nm: float 
 
 
 # ---------------------------------------------------------------------------
-# Stackup JSON generators (aligned identically with rustemx-stack presets)
+# Stackup JSON generators (aligned identically with rustems-stack presets)
 # ---------------------------------------------------------------------------
 def make_ihp_stackup() -> dict:
     return {
-        "schema": "rustemx.stackup.v1",
+        "schema": "rustems.stackup.v1",
         "name": "ihp-sg13g2",
         "domain": "ic",
         "bottom_boundary": "perfect_electric_conductor",
@@ -177,7 +177,7 @@ def make_ihp_stackup() -> dict:
 
 def make_ro4350b_2l_stackup() -> dict:
     return {
-        "schema": "rustemx.stackup.v1",
+        "schema": "rustems.stackup.v1",
         "name": "ro4350b-2l",
         "domain": "pcb",
         "bottom_boundary": "perfect_electric_conductor",
@@ -206,7 +206,7 @@ def make_ro4350b_2l_stackup() -> dict:
 
 def make_ro4350b_4l_stackup() -> dict:
     return {
-        "schema": "rustemx.stackup.v1",
+        "schema": "rustems.stackup.v1",
         "name": "ro4350b-4l",
         "domain": "pcb",
         "bottom_boundary": "open_half_space",
@@ -270,7 +270,7 @@ def generate_analytical_fixtures() -> None:
 
     # 1. 50 Ohm microstrip (10 mil RO4350B, W=0.52 mm, L=10 mm)
     write_json(d / "microstrip_50ohm_ro4350b.scene.json", {
-        "schema": "rustemx.scene.v1",
+        "schema": "rustems.scene.v1",
         "name": "microstrip_50ohm_ro4350b",
         "source": "synthetic",
         "stackup": ro2,
@@ -297,7 +297,7 @@ def generate_analytical_fixtures() -> None:
                          "lower_layer": "B.Cu", "upper_layer": "F.Cu"})
             vid += 1
     write_json(d / "gcpw_50ohm_ro4350b.scene.json", {
-        "schema": "rustemx.scene.v1",
+        "schema": "rustems.scene.v1",
         "name": "gcpw_50ohm_ro4350b",
         "source": "synthetic",
         "stackup": ro2,
@@ -321,7 +321,7 @@ def generate_analytical_fixtures() -> None:
     conds = [{"id": i + 1, "net": "LOOP", "layer": "TopMetal2", "polygon": poly_json(s)} for i, s in enumerate(segs)]
     y_bot = int(round(-50000.0 * math.sin(math.radians(67.5))))
     write_json(d / "loop_1turn_octagonal.scene.json", {
-        "schema": "rustemx.scene.v1",
+        "schema": "rustems.scene.v1",
         "name": "loop_1turn_octagonal",
         "source": "synthetic",
         "stackup": ihp,
@@ -337,7 +337,7 @@ def generate_analytical_fixtures() -> None:
 
     # 4. Parallel-plate MIM cap (20x20 um^2, MIM over Metal5)
     write_json(d / "mim_cap_20x20um.scene.json", {
-        "schema": "rustemx.scene.v1",
+        "schema": "rustems.scene.v1",
         "name": "mim_cap_20x20um",
         "source": "synthetic",
         "stackup": ihp,
@@ -357,7 +357,7 @@ def generate_analytical_fixtures() -> None:
     # 5. Cylindrical via (4L RO4350B, H=1.016 mm, R=0.15 mm)
     hole = [(int(round(450000 * math.cos(2 * math.pi * k / 12))), int(round(450000 * math.sin(2 * math.pi * k / 12)))) for k in range(12)]
     write_json(d / "via_cylindrical_ro4350b.scene.json", {
-        "schema": "rustemx.scene.v1",
+        "schema": "rustems.scene.v1",
         "name": "via_cylindrical_ro4350b",
         "source": "synthetic",
         "stackup": ro4,
@@ -431,7 +431,7 @@ def generate_ic_fixtures() -> None:
     ]
     write_gds(d / "ihp_ind_1turn_oct.gds", "ihp_ind_1turn_oct", polys1, texts1)
     write_json(d / "ihp_ind_1turn_oct.ports.json", {
-        "schema": "rustemx.ports.v1",
+        "schema": "rustems.ports.v1",
         "ports": [
             make_port_entry("P1", "TopMetal2", -8000, y_p1, 8000, 270.0),
             make_port_entry("P2", "TopMetal2", 8000, y_p1, 8000, 270.0),
@@ -475,7 +475,7 @@ def generate_ic_fixtures() -> None:
             (L_TM1, 1, x_p2, y_port, "P2"),
         ]
         pmap = {
-            "schema": "rustemx.ports.v1",
+            "schema": "rustems.ports.v1",
             "ports": [
                 make_port_entry("P1", "TopMetal2", x_p1, y_port, 6000, 270.0),
                 make_port_entry("P2", "TopMetal1", x_p2, y_port, 6000, 270.0),
@@ -521,7 +521,7 @@ def generate_ic_fixtures() -> None:
     ]
     write_gds(d / "ihp_xfmr_1to1_balun.gds", "ihp_xfmr_1to1_balun", polys_xf, texts_xf)
     write_json(d / "ihp_xfmr_1to1_balun.ports.json", {
-        "schema": "rustemx.ports.v1",
+        "schema": "rustems.ports.v1",
         "ports": [
             make_port_entry("P1", "TopMetal2", -9000, yp_bot, 8000, 270.0),
             make_port_entry("P2", "TopMetal2", 9000, yp_bot, 8000, 270.0),
@@ -543,7 +543,7 @@ def generate_ic_fixtures() -> None:
     ]
     write_gds(d / "ihp_cpw_50ohm_tm2.gds", "ihp_cpw_50ohm_tm2", polys_cpw, texts_cpw)
     write_json(d / "ihp_cpw_50ohm_tm2.ports.json", {
-        "schema": "rustemx.ports.v1",
+        "schema": "rustems.ports.v1",
         "ports": [
             make_port_entry("P1", "TopMetal2", 0, 0, 12000, 180.0),
             make_port_entry("P2", "TopMetal2", 400000, 0, 12000, 0.0),
@@ -566,7 +566,7 @@ def generate_ic_fixtures() -> None:
     ]
     write_gds(d / "ihp_rfcmim_cap.gds", "ihp_rfcmim_cap", polys_mim, texts_mim)
     write_json(d / "ihp_rfcmim_cap.ports.json", {
-        "schema": "rustemx.ports.v1",
+        "schema": "rustems.ports.v1",
         "ports": [
             make_port_entry("P1", "TopMetal1", -26000, 0, 16000, 180.0),
             make_port_entry("P2", "TopMetal1", 30000, 0, 16000, 0.0),
@@ -576,7 +576,7 @@ def generate_ic_fixtures() -> None:
     # 7. 3D Bondwire arch landing on TopMetal2 pad
     ihp = make_ihp_stackup()
     write_json(d / "ihp_bondwire_pad.scene.json", {
-        "schema": "rustemx.scene.v1",
+        "schema": "rustems.scene.v1",
         "name": "ihp_bondwire_pad",
         "source": "synthetic",
         "stackup": ihp,
@@ -604,7 +604,7 @@ def generate_ic_fixtures() -> None:
 # 3. KiCad 8/9/10 .kicad_pcb RF fixtures (DRC-clean + hostile controls)
 # ---------------------------------------------------------------------------
 def _u() -> str:
-    return str(uuid.uuid5(uuid.NAMESPACE_DNS, f"rustemx-{_u.counter}"))
+    return str(uuid.uuid5(uuid.NAMESPACE_DNS, f"rustems-{_u.counter}"))
 
 
 _u.counter = 0
@@ -612,7 +612,7 @@ _u.counter = 0
 
 def next_uuid() -> str:
     _u.counter += 1
-    return str(uuid.uuid5(uuid.NAMESPACE_DNS, f"rustemx-pcb-{_u.counter}"))
+    return str(uuid.uuid5(uuid.NAMESPACE_DNS, f"rustems-pcb-{_u.counter}"))
 
 
 def kicad_edge_cuts_rect(x0: float, y0: float, x1: float, y1: float) -> str:
@@ -718,7 +718,7 @@ def kicad_smd_pad_fp(ref: str, x: float, y: float, w: float, h: float, net_id: i
                      layer: str = "F.Cu") -> str:
     mask = "F.Mask" if layer == "F.Cu" else "B.Mask"
     silk = "F.SilkS" if layer == "F.Cu" else "B.SilkS"
-    return f"""  (footprint "RustEMX:RF_Pad" (layer "{layer}") (uuid "{next_uuid()}")
+    return f"""  (footprint "RustEMS:RF_Pad" (layer "{layer}") (uuid "{next_uuid()}")
     (at {x:.4f} {y:.4f})
     (property "Reference" "{ref}" (at 0 -1.5 0) (layer "{silk}") (hide yes) (uuid "{next_uuid()}")
       (effects (font (size 0.8 0.8) (thickness 0.12))))
@@ -730,7 +730,7 @@ def kicad_smd_pad_fp(ref: str, x: float, y: float, w: float, h: float, net_id: i
 
 
 def kicad_0201_fp(ref: str, x: float, y: float, net1: tuple[int, str], net2: tuple[int, str]) -> str:
-    return f"""  (footprint "RustEMX:C_0201" (layer "F.Cu") (uuid "{next_uuid()}")
+    return f"""  (footprint "RustEMS:C_0201" (layer "F.Cu") (uuid "{next_uuid()}")
     (at {x:.4f} {y:.4f})
     (property "Reference" "{ref}" (at 0 -1.2 0) (layer "F.SilkS") (hide yes) (uuid "{next_uuid()}")
       (effects (font (size 0.6 0.6) (thickness 0.1))))
@@ -756,7 +756,7 @@ def generate_pcb_fixtures() -> list[Path]:
             vias_b1.append(
                 f'  (via (at {x:.4f} {y:.4f}) (size 0.6000) (drill 0.3000) (layers "F.Cu" "B.Cu") (net 1) (uuid "{next_uuid()}"))'
             )
-    b1 = f"""(kicad_pcb (version 20240108) (generator "rustemx_gen") (generator_version "0.1")
+    b1 = f"""(kicad_pcb (version 20240108) (generator "rustems_gen") (generator_version "0.1")
   (general (thickness 0.324))
   (paper "A4")
 {kicad_layers_2l()}
@@ -787,7 +787,7 @@ def generate_pcb_fixtures() -> list[Path]:
     p_b1.write_text(b1)
     valid_boards.append(p_b1)
     write_json(d / "ro4350b_2l_microstrip_gcpw.ports.json", {
-        "schema": "rustemx.ports.v1",
+        "schema": "rustems.ports.v1",
         "ports": [
             {"name": "P1_GCPW", "kind": "edge", "z0_ohm": 50.0,
              "positive": {"mode": "kicad_pad", "footprint": "J1", "pad": "1", "direction_deg": 180.0}},
@@ -797,7 +797,7 @@ def generate_pcb_fixtures() -> list[Path]:
     })
 
     # Board 2: 4-layer RO4350B signal-to-signal via transition with GND antipads
-    b2 = f"""(kicad_pcb (version 20240108) (generator "rustemx_gen") (generator_version "0.1")
+    b2 = f"""(kicad_pcb (version 20240108) (generator "rustems_gen") (generator_version "0.1")
   (general (thickness 1.156))
   (paper "A4")
 {kicad_layers_4l()}
@@ -825,7 +825,7 @@ def generate_pcb_fixtures() -> list[Path]:
     p_b2.write_text(b2)
     valid_boards.append(p_b2)
     write_json(d / "ro4350b_4l_via_transition.ports.json", {
-        "schema": "rustemx.ports.v1",
+        "schema": "rustems.ports.v1",
         "ports": [
             {"name": "P1_TOP", "kind": "edge", "z0_ohm": 50.0,
              "positive": {"mode": "kicad_pad", "footprint": "J1", "pad": "1", "direction_deg": 180.0}},
@@ -838,7 +838,7 @@ def generate_pcb_fixtures() -> list[Path]:
     r_arc = 1.5
     s45 = r_arc * (1.0 - math.sqrt(0.5))
     c45 = r_arc * math.sqrt(0.5)
-    b3 = f"""(kicad_pcb (version 20240108) (generator "rustemx_gen") (generator_version "0.1")
+    b3 = f"""(kicad_pcb (version 20240108) (generator "rustems_gen") (generator_version "0.1")
   (general (thickness 0.324))
   (paper "A4")
 {kicad_layers_2l()}
@@ -873,7 +873,7 @@ def generate_pcb_fixtures() -> list[Path]:
     p_b3.write_text(b3)
     valid_boards.append(p_b3)
     write_json(d / "ro4350b_2l_diff_coupler.ports.json", {
-        "schema": "rustemx.ports.v1",
+        "schema": "rustems.ports.v1",
         "ports": [
             {"name": "P1", "kind": "edge", "z0_ohm": 50.0, "positive": {"mode": "kicad_pad", "footprint": "J1", "pad": "1", "direction_deg": 180.0}},
             {"name": "P2", "kind": "edge", "z0_ohm": 50.0, "positive": {"mode": "kicad_pad", "footprint": "J2", "pad": "1", "direction_deg": 0.0}},
@@ -890,7 +890,7 @@ def generate_pcb_fixtures() -> list[Path]:
             vias_b4.append(
                 f'  (via (at {x:.4f} {y:.4f}) (size 0.6000) (drill 0.3000) (layers "F.Cu" "B.Cu") (net 1) (uuid "{next_uuid()}"))'
             )
-    b4 = f"""(kicad_pcb (version 20240108) (generator "rustemx_gen") (generator_version "0.1")
+    b4 = f"""(kicad_pcb (version 20240108) (generator "rustems_gen") (generator_version "0.1")
   (general (thickness 1.156))
   (paper "A4")
 {kicad_layers_4l()}
@@ -923,7 +923,7 @@ def generate_pcb_fixtures() -> list[Path]:
     p_b4.write_text(b4)
     valid_boards.append(p_b4)
     write_json(d / "ro4350b_4l_28ghz_cob_launch.ports.json", {
-        "schema": "rustemx.ports.v1",
+        "schema": "rustems.ports.v1",
         "ports": [
             {"name": "P1_292MM", "kind": "edge", "z0_ohm": 50.0,
              "positive": {"mode": "kicad_pad", "footprint": "J1", "pad": "1", "direction_deg": 180.0}},

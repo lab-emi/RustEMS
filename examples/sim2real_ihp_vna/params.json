@@ -1,5 +1,5 @@
 {
-  "schema": "rustemx.calibrate.v1",
+  "schema": "rustems.calibrate.v1",
   "parameters": [
     {
       "name": "sio2_eps_r",

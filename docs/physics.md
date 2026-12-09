@@ -1,8 +1,8 @@
 # Electromagnetic Physics & Adjoint Formulation
 
-`RustEMX v0.2` implements first-principles layered-medium integral-equation physics across two unified, differentiable solver tiers — **3D thick-metal PEEC** and **conformal RWG/rooftop full-wave MPIE + stratified 2D `pFFT`** — sharing one stackup material model, algebraic Hamiltonian passivity engine, and zero-factorization reciprocal adjoint core.
+`RustEMS v0.2` implements first-principles layered-medium integral-equation physics across two unified, differentiable solver tiers — **3D thick-metal PEEC** and **conformal RWG/rooftop full-wave MPIE + stratified 2D `pFFT`** — sharing one stackup material model, algebraic Hamiltonian passivity engine, and zero-factorization reciprocal adjoint core.
 
-## 1. Stratified Media & Material Models (`rustemx-stack`)
+## 1. Stratified Media & Material Models (`rustems-stack`)
 
 - **Causal Broadband Dielectrics (Djordjevic-Sarkar)**: Models Rogers RO4350B, RO4450F, FR-4, and BEOL SiO₂/Si₃N₄ with Kramers-Kronig causal complex permittivity:
   $$\varepsilon(\omega) = \varepsilon_\infty + \frac{\Delta \varepsilon}{\ln(\omega_{\text{high}}/\omega_{\text{low}})} \ln\!\left(\frac{\omega_{\text{high}} + j\omega}{\omega_{\text{low}} + j\omega}\right)$$
@@ -30,7 +30,7 @@ For distributed RFIC/mmWave lines, couplers, bandpass filters, and multi-layer K
 ## 4. Greedy AAA AFS & Algebraic Hamiltonian Vector Fitting (`afs.rs`, `vector_fit.rs`)
 
 - **Greedy Nakatsukasa-Sète-Trefethen AAA AFS**: Adaptively selects rational interpolation support points across wide sweeps (`8–13` solves for 201-point sweeps in `1.31 s` IC / `3.11 s` 4L PCB; `5` solves for 51-pt `14k`-unknown SerDes bus in `38.21 s`).
-- **Algebraic Hamiltonian-Passive Vector Fitting**: Normalized Gustavsen Vector Fitting with exact algebraic Hamiltonian matrix eigenvalue passivity testing (`imag_eig_count == 0`) and first-order residue perturbation guarantees $\sigma_{\max}(S(j\omega)) \le 1$ across the entire continuous axis $\omega \in [0, \infty)$ — verified across `11/11` IC/PCB benchmarks (`-50.9` to `-78.7 dB` RMS, `11/11` late-time `100 ns RustSpice .tran` stable) with automatic `EMX_VF_SPARSE_GRID` pole-order capping.
+- **Algebraic Hamiltonian-Passive Vector Fitting**: Normalized Gustavsen Vector Fitting with exact algebraic Hamiltonian matrix eigenvalue passivity testing (`imag_eig_count == 0`) and first-order residue perturbation guarantees $\sigma_{\max}(S(j\omega)) \le 1$ across the entire continuous axis $\omega \in [0, \infty)$ — verified across `11/11` IC/PCB benchmarks (`-50.9` to `-78.7 dB` RMS, `11/11` late-time `100 ns RustSpice .tran` stable) with automatic `EMS_VF_SPARSE_GRID` pole-order capping.
 
 ## 5. C1-Smooth Zero-Factorization Reciprocal Adjoints (`adjoint.rs`, `rwg_adjoint.rs`, `calibrate.rs`)
 
@@ -40,4 +40,4 @@ using exact Schur-complement 3D panel-charge lifting (`q_panel = L_lift * q_node
 
 - **Zero extra matrix factorizations** regardless of parameter count $K$ (`8.4%` overhead for 20 simultaneous parameters on RWG-MPIE, `< 15%` gate),
 - **Verified to `< 1e-5` relative error** against independent central finite differences across 10+ geometric, bondwire, via, antipad, and stackup parameters on both PEEC and RWG-MPIE (including 4-port branch-line couplers and coupled-line BPFs),
-- Chains directly with **`RustSpice --sp-adjoint`** to **`2.63e-7`** end-to-end active LNA gradient parity and drives bounded L-BFGS-B **`rustemx calibrate`** (`11` iters, `9.58 s`, `-75.4%` holdout RMS reduction).
+- Chains directly with **`RustSpice --sp-adjoint`** to **`2.63e-7`** end-to-end active LNA gradient parity and drives bounded L-BFGS-B **`rustems calibrate`** (`11` iters, `9.58 s`, `-75.4%` holdout RMS reduction).

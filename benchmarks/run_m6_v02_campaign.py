@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2026 RustEDA contributors
-"""Quiet-host Apple M6 same-host benchmark campaign for RustEMX v0.2.
+"""Quiet-host Apple M6 same-host benchmark campaign for RustEMS v0.2.
 
 Measures 3-rep median wall times, peak RSS, physical invariants, accuracy vs
 converged 3D-extruded & 3D-solid AWS Palace v0.20.0 Order-2 FEM referees,
@@ -27,13 +27,13 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
-MOD = ROOT / "modules" / "RustEMX"
+MOD = ROOT / "modules" / "RustEMS"
 FIX = MOD / "fixtures"
 LNA_EVOLVED = MOD / "examples" / "ihp_28ghz_lna_rsi" / "evolved"
 BPF_EVOLVED = MOD / "examples" / "kicad_28ghz_bpf_rsi" / "evolved"
-V02_GATES = ROOT / ".work" / "rustemx-v02-gates"
+V02_GATES = ROOT / ".work" / "rustems-v02-gates"
 TMP_DIR = ROOT / ".work" / "tmp" / "m6_v02_bench"
-EMX_BIN = str(ROOT / ".work" / "target" / "RustEMX" / "release" / "rustemx")
+EMS_BIN = str(ROOT / ".work" / "target" / "RustEMS" / "release" / "rustems")
 
 
 def sha256_file(p: Path) -> str:
@@ -92,7 +92,7 @@ def main() -> int:
     ncores = int(subprocess.check_output(["sysctl", "-n", "hw.logicalcpu"], text=True).strip())
     macos_ver = platform.mac_ver()[0]
 
-    print(f"=== RustEMX v0.2 Quiet-Host Apple M6 Campaign ({cpu_brand}, {ncores}T, {mem_gib} GiB, macOS {macos_ver}) ===")
+    print(f"=== RustEMS v0.2 Quiet-Host Apple M6 Campaign ({cpu_brand}, {ncores}T, {mem_gib} GiB, macOS {macos_ver}) ===")
 
     # ------------------------------------------------------------------
     # 1. IC Passives (3D Thick-Metal PEEC + 2D Corner Skin + Si Eddy, 0% GPU)
@@ -109,7 +109,7 @@ def main() -> int:
     for name, gds, ports, f0, f1, npts in ic_specs:
         out_snp = TMP_DIR / f"{name}.snp"
         wall_ms, env = run_timed([
-            EMX_BIN, "solve", str(gds), "--stackup", "ihp-sg13g2", "--ports", str(ports),
+            EMS_BIN, "solve", str(gds), "--stackup", "ihp-sg13g2", "--ports", str(ports),
             "--tier", "peec", "--f-start-ghz", str(f0), "--f-stop-ghz", str(f1), "--points", str(npts),
             "--out", str(out_snp), "--format", "json", "--timing",
         ])
@@ -122,7 +122,7 @@ def main() -> int:
             "points": npts,
             "num_nodes": pl["num_nodes"],
             "num_branches": pl["num_branches"],
-            "rustemx_wall_ms": wall_ms,
+            "rustems_wall_ms": wall_ms,
             "gpu_used": dev["gpu_used"],
             "gpu_attribution": dev["gpu_kernel_attribution"],
             "invariants_passed": pl["invariants"]["passed"],
@@ -131,15 +131,15 @@ def main() -> int:
         }
         if "dL_pct" in p1m and p1m["dL_pct"] is not None:
             row["dL_pct"] = p1m["dL_pct"]
-            row["L_emx_nh"] = p1m["L_emx_nh"]
+            row["L_ems_nh"] = p1m["L_ems_nh"]
             row["L_ref_nh"] = p1m["L_ref_solid_nh"]
         if "dQ_peak_pct" in p1m and p1m["dQ_peak_pct"] is not None:
-            row["Q_peak_emx"] = p1m["Q_peak_emx"]
+            row["Q_peak_ems"] = p1m["Q_peak_ems"]
             row["Q_peak_ref_si"] = p1m["Q_peak_ref_si"]
             row["Q_peak_ref_solid"] = p1m["Q_peak_ref_solid"]
             row["dQ_peak_pct"] = p1m["dQ_peak_pct"]
-        if p1m.get("SRF_emx_ghz") is not None:
-            row["SRF_emx_ghz"] = p1m["SRF_emx_ghz"]
+        if p1m.get("SRF_ems_ghz") is not None:
+            row["SRF_ems_ghz"] = p1m["SRF_ems_ghz"]
             row["SRF_ref_ghz"] = p1m["SRF_ref_ghz"]
             row["dSRF_pct"] = p1m["dSRF_pct"]
         if name in p0_ref and "total_wall_s" in p0_ref[name]:
@@ -164,7 +164,7 @@ def main() -> int:
     for name, base_args, f0, f1, npts in dist_specs:
         out_snp = TMP_DIR / f"{name}.snp"
         wall_ms, env = run_timed([
-            EMX_BIN, "solve", *base_args, "--tier", "full-wave",
+            EMS_BIN, "solve", *base_args, "--tier", "full-wave",
             "--f-start-ghz", str(f0), "--f-stop-ghz", str(f1), "--points", str(npts),
             "--out", str(out_snp), "--format", "json", "--timing",
         ], reps=2)
@@ -175,7 +175,7 @@ def main() -> int:
             "f_range_ghz": [f0, f1],
             "points": npts,
             "num_branches": pl["num_branches"],
-            "rustemx_wall_ms": wall_ms,
+            "rustems_wall_ms": wall_ms,
             "gpu_used": dev["gpu_used"],
             "gpu_attribution": dev["gpu_kernel_attribution"],
             "invariants_passed": pl["invariants"]["passed"],
@@ -206,7 +206,7 @@ def main() -> int:
         "f_range_ghz": dvp["f_range_ghz"],
         "points": dvp["points"],
         "num_branches": dvp["num_branches"],
-        "rustemx_wall_ms": round(dvp["wall_s"] * 1000.0, 2),
+        "rustems_wall_ms": round(dvp["wall_s"] * 1000.0, 2),
         "gpu_used": False,
         "gpu_attribution": "0% GPU (pure-Rust CPU f64)",
         "invariants_passed": dvp["invariants_passed"],
@@ -224,14 +224,14 @@ def main() -> int:
     ]:
         out_snp = TMP_DIR / f"{name}.s2p"
         wall_ms, env = run_timed([
-            EMX_BIN, "solve", *base_args, "--f-start-ghz", str(f0), "--f-stop-ghz", str(f1),
+            EMS_BIN, "solve", *base_args, "--f-start-ghz", str(f0), "--f-stop-ghz", str(f1),
             "--points", "201", "--afs", "--out", str(out_snp), "--format", "json", "--timing",
         ], reps=2)
         pl, dev = env["payload"], env["device"]
         afs_cases[name] = {
             "points": 201,
             "actual_freq_solves": pl["actual_freq_solves"],
-            "rustemx_wall_s": round(wall_ms / 1000.0, 3),
+            "rustems_wall_s": round(wall_ms / 1000.0, 3),
             "budget_s": budget_s,
             "under_budget": (wall_ms / 1000.0) <= budget_s,
             "gpu_used": dev["gpu_used"],
@@ -253,7 +253,7 @@ def main() -> int:
          str(MOD / "examples/ihp_28ghz_lna_rsi/ro4350b_4l_rf_top.json"), 1000, "full-wave", "pcb"),
     ]:
         out_snp = TMP_DIR / f"{name}.s2p"
-        cmd = [EMX_BIN, "solve", str(inp), "--tier", tier, "--f-start-ghz", "1", "--f-stop-ghz", "55",
+        cmd = [EMS_BIN, "solve", str(inp), "--tier", tier, "--f-start-ghz", "1", "--f-stop-ghz", "55",
                "--points", "3", "--out", str(out_snp), "--format", "json", "--timing"]
         if stackup:
             cmd.extend(["--stackup", stackup])
@@ -269,7 +269,7 @@ def main() -> int:
             "tier": tier,
             "palace_metal_mode": pmeta.get("metal_mode", "3d"),
             "num_branches": pl["num_branches"],
-            "rustemx_wall_ms": wall_ms,
+            "rustems_wall_ms": wall_ms,
             "palace_order2_wall_s": round(pal_s, 2),
             "speedup_vs_palace_order2": round((pal_s * 1000.0) / wall_ms, 1),
             "ds11_28ghz": pmeta["ds11_28ghz"],
@@ -285,14 +285,14 @@ def main() -> int:
     # ------------------------------------------------------------------
     serdes_5g_out = TMP_DIR / "quad_serdes_5ghz.s16p"
     s5_wall, s5_rss, s5_env = run_once_with_rss([
-        EMX_BIN, "solve", str(FIX / "v02/kicad_4l_quad_serdes_bus.kicad_pcb"),
+        EMS_BIN, "solve", str(FIX / "v02/kicad_4l_quad_serdes_bus.kicad_pcb"),
         "--stackup", "ro4350b-4l", "--ports", str(FIX / "v02/kicad_4l_quad_serdes_bus.ports.json"),
         "--tier", "full-wave", "--f-start-ghz", "5", "--f-stop-ghz", "5", "--points", "1",
         "--out", str(serdes_5g_out), "--format", "json", "--timing",
     ])
     serdes_afs_out = TMP_DIR / "quad_serdes_afs51.s16p"
     safs_wall, safs_rss, safs_env = run_once_with_rss([
-        EMX_BIN, "solve", str(FIX / "v02/kicad_4l_quad_serdes_bus.kicad_pcb"),
+        EMS_BIN, "solve", str(FIX / "v02/kicad_4l_quad_serdes_bus.kicad_pcb"),
         "--stackup", "ro4350b-4l", "--ports", str(FIX / "v02/kicad_4l_quad_serdes_bus.ports.json"),
         "--tier", "full-wave", "--f-start-ghz", "1", "--f-stop-ghz", "10", "--points", "51", "--afs",
         "--out", str(serdes_afs_out), "--format", "json", "--timing",
@@ -322,10 +322,10 @@ def main() -> int:
     # 6. Apple M6 Metal GPU Batched Complex LU (Live Quiet-Host Run)
     # ------------------------------------------------------------------
     gpu_test = subprocess.run(
-        ["cargo", "test", "--release", "--offline", "-p", "rustemx-solver", "--lib", "--",
+        ["cargo", "test", "--release", "--offline", "-p", "rustems-solver", "--lib", "--",
          "benchmark_metal_batched_lu_vs_12t_cpu", "--ignored", "--nocapture"],
         cwd=str(MOD),
-        env={**os.environ, "CARGO_TARGET_DIR": str(ROOT / ".work/target/RustEMX")},
+        env={**os.environ, "CARGO_TARGET_DIR": str(ROOT / ".work/target/RustEMS")},
         check=True, capture_output=True, text=True,
     )
     gpu_rows = []
@@ -385,7 +385,7 @@ def main() -> int:
             out_p = TMP_DIR / f"det_{det_name}_{label}.s2p"
             t0 = time.perf_counter()
             subprocess.run([
-                EMX_BIN, "solve", *base_args, "--threads", str(th), "--device", dev_flag,
+                EMS_BIN, "solve", *base_args, "--threads", str(th), "--device", dev_flag,
                 "--out", str(out_p), "--quiet",
             ], check=True)
             times_ms[label] = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -412,7 +412,7 @@ def main() -> int:
             round(min(v["rms_error_db"] for v in vf_cases.values()), 2),
             round(max(v["rms_error_db"] for v in vf_cases.values()), 2),
         ],
-        "sparse_grid_guard_verified": p4["hamiltonian_vf_and_100ns_tran"]["sparse_grid_guard"]["emx_vf_sparse_grid_emitted"],
+        "sparse_grid_guard_verified": p4["hamiltonian_vf_and_100ns_tran"]["sparse_grid_guard"]["ems_vf_sparse_grid_emitted"],
         "sim2real_ihp_vna_calibration": {
             "wall_s": cal["wall_s"],
             "iterations": cal["iterations"],
@@ -438,11 +438,11 @@ def main() -> int:
             "nf_db": lna_sf["rsi"]["baseline"]["nf_db"],
             "k_min_1_61ghz": lna_sf["rsi"]["baseline"]["k_min_1_61ghz"],
         },
-        "evolved_rustemx_rustspice": lna_sf["lna_28ghz_comparison"]["rustemx_plus_rustspice"],
+        "evolved_rustems_rustspice": lna_sf["lna_28ghz_comparison"]["rustems_plus_rustspice"],
         "signoff_palace_3d_solid_rustspice": lna_sf["lna_28ghz_comparison"]["palace_plus_rustspice"],
         "signoff_palace_3d_solid_ngspice47": lna_sf["lna_28ghz_comparison"]["palace_plus_ngspice47"],
-        "abs_delta_s21_emx_vs_palace_ngspice_db": lna_sf["lna_28ghz_comparison"]["abs_delta_s21_emx_vs_palace_ngspice_db"],
-        "abs_delta_nf_emx_vs_palace_ngspice_db": lna_sf["lna_28ghz_comparison"]["abs_delta_nf_emx_vs_palace_ngspice_db"],
+        "abs_delta_s21_ems_vs_palace_ngspice_db": lna_sf["lna_28ghz_comparison"]["abs_delta_s21_ems_vs_palace_ngspice_db"],
+        "abs_delta_nf_ems_vs_palace_ngspice_db": lna_sf["lna_28ghz_comparison"]["abs_delta_nf_ems_vs_palace_ngspice_db"],
         "abs_delta_s21_rustspice_vs_ngspice_db": lna_sf["lna_28ghz_comparison"]["abs_delta_s21_rustspice_vs_ngspice_db"],
         "abs_delta_nf_rustspice_vs_ngspice_db": lna_sf["lna_28ghz_comparison"]["abs_delta_nf_rustspice_vs_ngspice_db"],
         "external_drc": lna_sf["external_drc"],
@@ -455,7 +455,7 @@ def main() -> int:
         "rsi_wall_s": bpf_sf["rsi"]["rsi_wall_s"],
         "ms_per_iter": bpf_sf["rsi"]["ms_per_iter"],
         "baseline_metrics": bpf_sf["rsi"]["baseline"]["metrics"],
-        "rustemx_evolved_metrics": bpf_sf["rustemx_evolved_metrics"],
+        "rustems_evolved_metrics": bpf_sf["rustems_evolved_metrics"],
         "palace_3d_order2_metrics": bpf_sf["palace_3d_order2_metrics"],
         "palace_3d_order2_wall_s": bpf_sf["palace_meta"]["total_wall_s"],
         "abs_delta_f0_ghz": bpf_sf["abs_delta_f0_ghz"],
@@ -472,7 +472,7 @@ def main() -> int:
     }
 
     receipt = {
-        "schema": "rustemx.apple-m6-v02-benchmark.v1",
+        "schema": "rustems.apple-m6-v02-benchmark.v1",
         "version": "0.2.0",
         "date": "2026-12-08",
         "host": {
@@ -495,7 +495,7 @@ def main() -> int:
             "ihp_ind_3turn_oct_srf_err_pct": {"v01": 20.4, "v02": ic_cases["ihp_ind_3turn_oct"]["dSRF_pct"]},
             "microstrip_ro4350b_phase_err_deg": {"v01": 7.3, "v02": dist_cases["microstrip_50ohm_ro4350b"]["max_phase_deg"]},
             "ihp_cpw_110ghz_phase_err_deg": {"v01": 23.4, "v02": dist_cases["ihp_cpw_50ohm_tm2"]["max_phase_deg"]},
-            "lna_signoff_delta_s21_db": {"v01": 0.396, "v02": lna_summary["abs_delta_s21_emx_vs_palace_ngspice_db"]},
+            "lna_signoff_delta_s21_db": {"v01": 0.396, "v02": lna_summary["abs_delta_s21_ems_vs_palace_ngspice_db"]},
             "lna_signoff_palace_s21_db": {"v01": 15.31, "v02": round(lna_summary["signoff_palace_3d_solid_ngspice47"]["s21_db"], 2)},
             "metal_gpu_max_speedup_vs_12t_cpu": {"v01": 1.89, "v02": metal_gpu_section["max_speedup_vs_12t_cpu"]},
         },
@@ -516,7 +516,7 @@ def main() -> int:
     assert size_bytes <= 65536, f"Receipt exceeds 65536-byte cap: {size_bytes} bytes"
 
     mod_out = MOD / "benchmarks" / "apple_m6_v02_results.json"
-    doc_out = ROOT / "docs" / "benchmarks" / "rustemx-v02-apple-m6-20261208.json"
+    doc_out = ROOT / "docs" / "benchmarks" / "rustems-v02-apple-m6-20261208.json"
     mod_out.write_text(payload_text)
     doc_out.write_text(payload_text)
     print(f"\nWrote {mod_out} and {doc_out} ({size_bytes} bytes <= 65536)")

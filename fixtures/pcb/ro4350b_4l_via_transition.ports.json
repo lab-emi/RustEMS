@@ -1,5 +1,5 @@
 {
-  "schema": "rustemx.ports.v1",
+  "schema": "rustems.ports.v1",
   "ports": [
     {
       "name": "P1_TOP",

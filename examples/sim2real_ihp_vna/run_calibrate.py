@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2026 RustEDA contributors
-"""Run 6-parameter Sim-to-Real stackup calibration via `rustemx calibrate` (bounded L-BFGS-B)."""
+"""Run 6-parameter Sim-to-Real stackup calibration via `rustems calibrate` (bounded L-BFGS-B)."""
 from __future__ import annotations
 
 import argparse
@@ -24,20 +24,20 @@ def find_repo_root() -> Path:
     return THIS_DIR.parents[3]
 
 
-def resolve_rustemx(repo_root: Path) -> str:
-    if os.environ.get("RUSTEMX_BIN"):
-        return os.environ["RUSTEMX_BIN"]
-    cand = repo_root / ".work/target/RustEMX/release/rustemx"
+def resolve_rustems(repo_root: Path) -> str:
+    if os.environ.get("RUSTEMS_BIN"):
+        return os.environ["RUSTEMS_BIN"]
+    cand = repo_root / ".work/target/RustEMS/release/rustems"
     if cand.is_file():
         return str(cand)
-    found = shutil.which("rustemx")
+    found = shutil.which("rustems")
     if found:
         return found
-    raise FileNotFoundError("Could not find rustemx; set $RUSTEMX_BIN")
+    raise FileNotFoundError("Could not find rustems; set $RUSTEMS_BIN")
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Run 6-parameter IHP Sim-to-Real calibration via rustemx calibrate")
+    ap = argparse.ArgumentParser(description="Run 6-parameter IHP Sim-to-Real calibration via rustems calibrate")
     ap.add_argument("--max-iters", type=int, default=24)
     ap.add_argument("--holdout-every", type=int, default=3)
     ap.add_argument("--tier", default="peec", choices=("peec", "full-wave"))
@@ -45,7 +45,7 @@ def main() -> int:
     args = ap.parse_args()
 
     repo_root = find_repo_root()
-    rustemx_bin = resolve_rustemx(repo_root)
+    rustems_bin = resolve_rustems(repo_root)
     mod_root = THIS_DIR.parents[1]
     gds_path = mod_root / "fixtures/ic/ihp_ind_1turn_oct.gds"
     ports_path = mod_root / "fixtures/ic/ihp_ind_1turn_oct.ports.json"
@@ -57,7 +57,7 @@ def main() -> int:
     t0 = time.perf_counter()
     res = subprocess.run(
         [
-            rustemx_bin, "calibrate", str(gds_path),
+            rustems_bin, "calibrate", str(gds_path),
             "--stackup", str(nom_stackup),
             "--ports", str(ports_path),
             "--target", str(target_s2p),
@@ -82,7 +82,7 @@ def main() -> int:
         "out_stackup_written": out_stackup.is_file(),
     }
     receipt = {
-        "schema": "rustemx.sim2real_calibrate_receipt.v1",
+        "schema": "rustems.sim2real_calibrate_receipt.v1",
         "device": env["device"],
         "wall_s": round(wall_s, 3),
         "tier": args.tier,

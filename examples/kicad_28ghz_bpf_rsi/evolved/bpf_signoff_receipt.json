@@ -1,7 +1,7 @@
 {
-  "schema": "rustemx.phase5_bpf_signoff.v1",
+  "schema": "rustems.phase5_bpf_signoff.v1",
   "rsi": {
-    "schema": "rustemx.bpf_rsi_summary.v1",
+    "schema": "rustems.bpf_rsi_summary.v1",
     "total_iterations": 52,
     "rsi_wall_s": 154.984,
     "ms_per_iter": 2980.5,
@@ -77,7 +77,7 @@
     "kicad_cli_violations": 0,
     "kicad_cli_unconnected": 0
   },
-  "rustemx_evolved_metrics": {
+  "rustems_evolved_metrics": {
     "f0_ghz": 27.9831,
     "f_low_3db_ghz": 26.1897,
     "f_high_3db_ghz": 29.7765,

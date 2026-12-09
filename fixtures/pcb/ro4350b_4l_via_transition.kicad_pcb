@@ -135,7 +135,7 @@
 			(outputdirectory "")
 		)
 	)
-	(footprint "RustEMX:RF_Pad"
+	(footprint "RustEMS:RF_Pad"
 		(layer "F.Cu")
 		(uuid "da76b763-d96f-5c5b-bbf0-7a88b1202fd4")
 		(at 3 5)
@@ -195,7 +195,7 @@
 		)
 		(embedded_fonts no)
 	)
-	(footprint "RustEMX:RF_Pad"
+	(footprint "RustEMS:RF_Pad"
 		(layer "B.Cu")
 		(uuid "f72df890-a4c2-5c17-bea0-96ff19b6194c")
 		(at 13 5)

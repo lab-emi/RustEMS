@@ -1,0 +1,30 @@
+[package]
+name = "rustems-cli"
+description = "Unified rustems CLI for 2.5D/3D EM extraction, differentiable adjoints, network cascading, Vector Fitting, and KiCad back-annotation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "rustems"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+num-complex.workspace = true
+rayon.workspace = true
+rusteda-compute.workspace = true
+rustems-frontends.workspace = true
+rustems-geom.workspace = true
+rustems-network.workspace = true
+rustems-solver.workspace = true
+rustems-stack.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

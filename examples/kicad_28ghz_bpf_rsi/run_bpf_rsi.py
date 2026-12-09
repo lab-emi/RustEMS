@@ -5,10 +5,10 @@
 
 Executes >= 50 live closed-loop iterations directly on a native KiCad `.kicad_pcb` board:
   1. Surgically edits all resonator lengths, widths, coupling gaps, and output launch pad
-     coordinates inside `.kicad_pcb` via `rustemx backannotate` (`KicadEditOp::SetSegmentGeometry`
+     coordinates inside `.kicad_pcb` via `rustems backannotate` (`KicadEditOp::SetSegmentGeometry`
      + `KicadEditOp::SetFootprintPos`).
   2. Extracts exact conformal full-wave RWG-MPIE S-parameters and zero-extra-LU reciprocal
-     adjoint sensitivities (`dS/dp`) via `rustemx adjoint --tier full-wave`.
+     adjoint sensitivities (`dS/dp`) via `rustems adjoint --tier full-wave`.
   3. Chains the analytical layout Jacobian (`J_layout`) with `dFOM/dS` to drive bounded Adam
      optimization from the intentionally detuned baseline (`f0 ~ 25.5 GHz`, `IL > 4.5 dB`,
      `RL < 7 dB`) to the 28 GHz target specs (`f0 = 28.0 +/- 0.1 GHz`, `BW = 2.5..4.0 GHz`,
@@ -155,7 +155,7 @@ def build_adjoint_params_json(groups: dict[str, list[int]]) -> dict:
     if groups["feed_out"]:
         params.append({"name": "feed_out_cx", "kind": "shape_shift", "shape_ids": groups["feed_out"], "dir_xy": [1.0, 0.0]})
         params.append({"name": "feed_out_cy", "kind": "shape_shift", "shape_ids": groups["feed_out"], "dir_xy": [0.0, 1.0]})
-    return {"schema": "rustemx.params.v1", "parameters": params}
+    return {"schema": "rustems.params.v1", "parameters": params}
 
 
 def eval_objective_and_ds(rows: list[tuple[float, list[list[complex]]]]) -> tuple[float, list[dict[str, complex]]]:
@@ -229,11 +229,11 @@ def main() -> int:
     ap.add_argument("--iters", type=int, default=52)
     ap.add_argument("--work-dir", default=str(find_repo_root() / ".work/tmp/bpf_28ghz_rsi"))
     ap.add_argument("--out-dir", default=str(THIS_DIR / "evolved"))
-    ap.add_argument("--receipt", default=str(find_repo_root() / ".work/rustemx-v02-gates/phase5_bpf_rsi.json"))
+    ap.add_argument("--receipt", default=str(find_repo_root() / ".work/rustems-v02-gates/phase5_bpf_rsi.json"))
     args = ap.parse_args()
 
     repo_root = find_repo_root()
-    rustemx_bin = resolve_tool("RUSTEMX_BIN", repo_root / ".work/target/RustEMX/release/rustemx", "rustemx")
+    rustems_bin = resolve_tool("RUSTEMS_BIN", repo_root / ".work/target/RustEMS/release/rustems", "rustems")
     kicad_cli_bin = resolve_tool("KICAD_CLI_BIN", None, "kicad-cli")
 
     work_dir = Path(args.work_dir).resolve()
@@ -260,12 +260,12 @@ def main() -> int:
     def backannotate_and_inspect(p: dict[str, float]) -> dict[str, list[int]]:
         ops_p.write_text(json.dumps(gb.make_backannotate_ops(p), indent=2) + "\n")
         subprocess.run(
-            [rustemx_bin, "backannotate", str(base_pcb), "--ops", str(ops_p), "--out", str(cur_pcb), "--quiet"],
+            [rustems_bin, "backannotate", str(base_pcb), "--ops", str(ops_p), "--out", str(cur_pcb), "--quiet"],
             check=True,
         )
         subprocess.run(
             [
-                rustemx_bin, "inspect", str(cur_pcb),
+                rustems_bin, "inspect", str(cur_pcb),
                 "--stackup", "ro4350b-2l", "--ports", str(ports_p),
                 "--out-scene", str(sc_p), "--quiet",
             ],
@@ -277,7 +277,7 @@ def main() -> int:
         backannotate_and_inspect(p)
         subprocess.run(
             [
-                rustemx_bin, "solve", str(cur_pcb),
+                rustems_bin, "solve", str(cur_pcb),
                 "--stackup", "ro4350b-2l", "--ports", str(ports_p),
                 "--tier", "full-wave", "--f-start-ghz", "20", "--f-stop-ghz", "36",
                 "--points", "65", "--afs", "--out", str(dst_s2p), "--format", "json",
@@ -291,7 +291,7 @@ def main() -> int:
         params_p.write_text(json.dumps(build_adjoint_params_json(groups)) + "\n")
         subprocess.run(
             [
-                rustemx_bin, "adjoint", str(sc_p),
+                rustems_bin, "adjoint", str(sc_p),
                 "--params", str(params_p), "--tier", "full-wave",
                 "--f-start-ghz", "27.0", "--f-stop-ghz", "29.2", "--points", "3",
                 "--out", str(adj_out_p), "--out-touchstone", str(s2p_3pt), "--format", "json",
@@ -340,7 +340,7 @@ def main() -> int:
         f"RL(28G)={base_m['rl_28ghz_db']:.2f} dB  DRC={base_v}/{base_u}"
     )
 
-    print(f"=== [BPF RSI 2/3] Live {args.iters}-Iteration `rustemx backannotate` + RWG-MPIE Adjoint RSI ===")
+    print(f"=== [BPF RSI 2/3] Live {args.iters}-Iteration `rustems backannotate` + RWG-MPIE Adjoint RSI ===")
     t_rsi_start = time.perf_counter()
     cur_p = dict(base_p)
     best_p = dict(base_p)
@@ -446,7 +446,7 @@ def main() -> int:
         "kicad_drc_zero": fin_v == 0 and fin_u == 0,
     }
     summary = {
-        "schema": "rustemx.bpf_rsi_summary.v1",
+        "schema": "rustems.bpf_rsi_summary.v1",
         "total_iterations": args.iters,
         "rsi_wall_s": round(rsi_wall_s, 3),
         "ms_per_iter": round(rsi_wall_s / max(args.iters, 1) * 1e3, 1),

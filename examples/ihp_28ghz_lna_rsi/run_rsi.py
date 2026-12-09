@@ -8,16 +8,16 @@ Executes >= 100 complete closed-loop electromagnetic + circuit optimization iter
   - 3D JEDEC gold bondwire arches (input & output chip-on-board interconnects)
   - Native 4-layer Rogers RO4350B/RO4450F KiCad PCB GCPW launches (.kicad_pcb)
   - Cached black-box AWS Palace Order-2 2.92 mm coaxial edge-launch connector (.s2p)
-  - Live `RustEMX` full-wave MPIE + reciprocal adjoint sensitivities (`dS_EM/dp`)
+  - Live `RustEMS` full-wave MPIE + reciprocal adjoint sensitivities (`dS_EM/dp`)
   - Live `RustSpice` `.sp` RF S-parameter + Nyquist-Twiss Noise Figure + Rollett K + exact circuit
     adjoint (`dS_LNA/dY_EM`) over unmodified IHP SG13G2 `cornerHBT.lib` (`npn13G2` 5T VBIC OSDI)
   - Periodic & final black-box KLayout IHP SG13G2 DRC and `kicad-cli pcb drc` verification
 
 Environment variables (zero hardcoded host paths):
-  - RUSTEMX_IHP_PDK / IHP_PDK_ROOT : path to `ihp-sg13g2` PDK root (containing libs.tech/...)
-  - RUSTEMX_BIN                    : path to `rustemx` release binary
+  - RUSTEMS_IHP_PDK / IHP_PDK_ROOT : path to `ihp-sg13g2` PDK root (containing libs.tech/...)
+  - RUSTEMS_BIN                    : path to `rustems` release binary
   - RUSTSPICE_BIN                  : path to `rustspice` release binary
-  - RUSTEMX_OSDI                   : path to compiled `vbic_1p3_5t.osdi`
+  - RUSTEMS_OSDI                   : path to compiled `vbic_1p3_5t.osdi`
   - KLAYOUT_BIN                    : path to `klayout` CLI (optional, auto-discovered on PATH)
   - KICAD_CLI_BIN                  : path to `kicad-cli` CLI (optional, auto-discovered on PATH)
 """
@@ -61,11 +61,11 @@ def resolve_tool(env_key: str, default_path: Path | None, bin_name: str) -> str:
 
 
 def resolve_ihp_pdk(cli_pdk: str | None) -> Path:
-    for cand in (cli_pdk, os.environ.get("RUSTEMX_IHP_PDK"), os.environ.get("IHP_PDK_ROOT")):
+    for cand in (cli_pdk, os.environ.get("RUSTEMS_IHP_PDK"), os.environ.get("IHP_PDK_ROOT")):
         if cand and Path(cand).is_dir():
             return Path(cand).resolve()
     raise FileNotFoundError(
-        "IHP SG13G2 PDK root not found. Pass --pdk-root or set $RUSTEMX_IHP_PDK / $IHP_PDK_ROOT."
+        "IHP SG13G2 PDK root not found. Pass --pdk-root or set $RUSTEMS_IHP_PDK / $IHP_PDK_ROOT."
     )
 
 
@@ -127,7 +127,7 @@ class RsiContext:
         pdk_root: Path,
         work_dir: Path,
         out_dir: Path,
-        rustemx_bin: str,
+        rustems_bin: str,
         rustspice_bin: str,
         osdi_path: str,
         klayout_bin: str | None,
@@ -137,7 +137,7 @@ class RsiContext:
         self.pdk_root = pdk_root
         self.work_dir = work_dir
         self.out_dir = out_dir
-        self.rustemx_bin = rustemx_bin
+        self.rustems_bin = rustems_bin
         self.rustspice_bin = rustspice_bin
         self.osdi_path = osdi_path
         self.klayout_bin = klayout_bin
@@ -145,7 +145,7 @@ class RsiContext:
         self.conn_s2p = (THIS_DIR / "connector_2p92mm_palace.s2p").resolve()
         self.pcb_stackup = (THIS_DIR / "ro4350b_4l_rf_top.json").resolve()
         self.bw_stackup_scene = (
-            repo_root / "modules/RustEMX/fixtures/analytical/microstrip_50ohm_ro4350b.scene.json"
+            repo_root / "modules/RustEMS/fixtures/analytical/microstrip_50ohm_ro4350b.scene.json"
         ).resolve()
         self.hbt_lib = (pdk_root / "libs.tech/ngspice/models/cornerHBT.lib").resolve()
         self.ihp_drc_rule = (pdk_root / "libs.tech/klayout/tech/drc/ihp-sg13g2.drc").resolve()
@@ -173,7 +173,7 @@ class RsiContext:
         if not with_adjoint:
             subprocess.run(
                 [
-                    self.rustemx_bin, "solve", str(gds),
+                    self.rustems_bin, "solve", str(gds),
                     "--stackup", "ihp-sg13g2", "--ports", str(ports),
                     "--tier", "peec", "--threads", str(threads),
                     "--f-start-ghz", str(f_start), "--f-stop-ghz", str(f_stop), "--points", str(points),
@@ -185,7 +185,7 @@ class RsiContext:
 
         subprocess.run(
             [
-                self.rustemx_bin, "inspect", str(gds),
+                self.rustems_bin, "inspect", str(gds),
                 "--stackup", "ihp-sg13g2", "--ports", str(ports),
                 "--out-scene", str(scene_p), "--quiet",
             ],
@@ -196,7 +196,7 @@ class RsiContext:
         params_p = self.work_dir / f"{tag}.params.json"
         adj_p = self.work_dir / f"{tag}.adj.json"
         params_p.write_text(json.dumps({
-            "schema": "rustemx.params.v1",
+            "schema": "rustems.params.v1",
             "parameters": [
                 {"name": f"{tag}_r_scale", "kind": "radial_scale", "shape_ids": tm2_ids, "center_xy_m": [0.0, 0.0]},
                 {"name": f"{tag}_width", "kind": "shape_width", "shape_ids": tm2_ids, "axis": "transverse"},
@@ -204,7 +204,7 @@ class RsiContext:
         }))
         subprocess.run(
             [
-                self.rustemx_bin, "adjoint", str(scene_p),
+                self.rustems_bin, "adjoint", str(scene_p),
                 "--params", str(params_p), "--tier", "peec", "--threads", str(threads),
                 "--f-start-ghz", str(f_start), "--f-stop-ghz", str(f_stop), "--points", str(points),
                 "--out", str(adj_p), "--out-touchstone", str(s2p), "--format", "json",
@@ -234,7 +234,7 @@ class RsiContext:
         if not with_adjoint:
             subprocess.run(
                 [
-                    self.rustemx_bin, "solve", str(scene_p),
+                    self.rustems_bin, "solve", str(scene_p),
                     "--tier", "full-wave", "--threads", str(threads),
                     "--f-start-ghz", str(f_start), "--f-stop-ghz", str(f_stop), "--points", str(points),
                     "--out", str(s2p), "--format", "json",
@@ -246,14 +246,14 @@ class RsiContext:
         params_p = self.work_dir / "bw.params.json"
         adj_p = self.work_dir / "bw.adj.json"
         params_p.write_text(json.dumps({
-            "schema": "rustemx.params.v1",
+            "schema": "rustems.params.v1",
             "parameters": [
                 {"name": "h_bw", "kind": "bondwire_loop_height", "bondwire_id": 1},
             ],
         }))
         subprocess.run(
             [
-                self.rustemx_bin, "adjoint", str(scene_p),
+                self.rustems_bin, "adjoint", str(scene_p),
                 "--params", str(params_p), "--tier", "full-wave", "--threads", str(threads),
                 "--f-start-ghz", str(f_start), "--f-stop-ghz", str(f_stop), "--points", str(points),
                 "--out", str(adj_p), "--out-touchstone", str(s2p), "--format", "json",
@@ -283,7 +283,7 @@ class RsiContext:
         if not with_adjoint:
             subprocess.run(
                 [
-                    self.rustemx_bin, "solve", str(pcb_p),
+                    self.rustems_bin, "solve", str(pcb_p),
                     "--stackup", str(self.pcb_stackup), "--ports", str(ports_p),
                     "--roi-halo-um", "1000", "--tier", "full-wave", "--threads", str(threads),
                     "--f-start-ghz", str(f_start), "--f-stop-ghz", str(f_stop), "--points", str(points),
@@ -295,7 +295,7 @@ class RsiContext:
 
         subprocess.run(
             [
-                self.rustemx_bin, "inspect", str(pcb_p),
+                self.rustems_bin, "inspect", str(pcb_p),
                 "--stackup", str(self.pcb_stackup), "--ports", str(ports_p),
                 "--roi-halo-um", "1000", "--out-scene", str(scene_p), "--quiet",
             ],
@@ -316,7 +316,7 @@ class RsiContext:
         params_p = self.work_dir / "pcb.params.json"
         adj_p = self.work_dir / "pcb.adj.json"
         params_p.write_text(json.dumps({
-            "schema": "rustemx.params.v1",
+            "schema": "rustems.params.v1",
             "parameters": [
                 {"name": "w_pcb", "kind": "shape_width", "shape_ids": sig_ids, "axis": "y"},
                 {"name": "g_pcb_top", "kind": "shape_shift", "shape_ids": top_gnd, "dir_xy": [0.0, -1.0]},
@@ -325,7 +325,7 @@ class RsiContext:
         }))
         subprocess.run(
             [
-                self.rustemx_bin, "adjoint", str(scene_p),
+                self.rustems_bin, "adjoint", str(scene_p),
                 "--params", str(params_p), "--tier", "full-wave", "--threads", str(threads),
                 "--f-start-ghz", str(f_start), "--f-stop-ghz", str(f_stop), "--points", str(points),
                 "--out", str(adj_p), "--out-touchstone", str(s2p), "--format", "json",
@@ -557,7 +557,7 @@ def d_mag_db_d_theta(s_c: complex, ds_dtheta: complex) -> float:
 
 
 def compute_chained_em_gradients(p: dict, em: dict[str, dict], sp: dict, m: dict) -> dict[str, float]:
-    """Exact chained RustEMX (dY_EM/dtheta) x RustSpice (dS_LNA/dY_EM) analytical gradients."""
+    """Exact chained RustEMS (dY_EM/dtheta) x RustSpice (dS_LNA/dY_EM) analytical gradients."""
     fi = m["idx28"]
     adj_map = {b["name"]: b["ds_dy"] for b in sp["em_adjoints"][fi]}
     w11, w21, w22 = d_fom_d_s_db(m)
@@ -608,7 +608,7 @@ def compute_chained_em_gradients(p: dict, em: dict[str, dict], sp: dict, m: dict
 
 
 def verify_chained_adjoint_oracle(ctx: RsiContext, p: dict, em: dict[str, dict], sp0: dict) -> dict:
-    """Verify exact RustEMX x RustSpice chained adjoint dS_LNA/d(lb_r_scale) vs central FD."""
+    """Verify exact RustEMS x RustSpice chained adjoint dS_LNA/d(lb_r_scale) vs central FD."""
     fi = 1  # 28.0 GHz on [1, 28, 55]
     s0 = load_s2p_at_index(em["lb"]["s2p"], fi)
     ds_mat = ds_raw_to_mat(em["lb"]["grads"][0]["per_freq"][fi]["ds_dp"])
@@ -721,14 +721,14 @@ def main() -> int:
     ap.add_argument("--iters", type=int, default=100, help="Number of inner continuous adjoint RSI iterations")
     ap.add_argument("--work-dir", default=".work/tmp/phase5b/rsi_run", help="Scratch working directory")
     ap.add_argument("--out-dir", default=str(THIS_DIR / "evolved"), help="Directory for evolved design artifacts")
-    ap.add_argument("--receipt", default=".work/rustemx-gates/phase5_rsi.json", help="Machine-readable summary JSON")
+    ap.add_argument("--receipt", default=".work/rustems-gates/phase5_rsi.json", help="Machine-readable summary JSON")
     args = ap.parse_args()
 
     repo_root = find_repo_root()
     pdk_root = resolve_ihp_pdk(args.pdk_root)
-    rustemx_bin = resolve_tool("RUSTEMX_BIN", repo_root / ".work/target/RustEMX/release/rustemx", "rustemx")
+    rustems_bin = resolve_tool("RUSTEMS_BIN", repo_root / ".work/target/RustEMS/release/rustems", "rustems")
     rustspice_bin = resolve_tool("RUSTSPICE_BIN", repo_root / ".work/target/RustSpice/release/rustspice", "rustspice")
-    osdi_path = resolve_tool("RUSTEMX_OSDI", repo_root / ".work/osdi/vbic_1p3_5t.osdi", "vbic_1p3_5t.osdi")
+    osdi_path = resolve_tool("RUSTEMS_OSDI", repo_root / ".work/osdi/vbic_1p3_5t.osdi", "vbic_1p3_5t.osdi")
     klayout_bin = os.environ.get("KLAYOUT_BIN") or shutil.which("klayout")
     kicad_cli_bin = os.environ.get("KICAD_CLI_BIN") or shutil.which("kicad-cli")
 
@@ -737,7 +737,7 @@ def main() -> int:
         pdk_root=pdk_root,
         work_dir=Path(args.work_dir),
         out_dir=Path(args.out_dir),
-        rustemx_bin=rustemx_bin,
+        rustems_bin=rustems_bin,
         rustspice_bin=rustspice_bin,
         osdi_path=osdi_path,
         klayout_bin=klayout_bin,
@@ -766,8 +766,8 @@ def main() -> int:
         f"K_min={base_m['k_min']:.2f}  FOM={base_m['fom']:.2f}  DRC={base_drc}"
     )
 
-    # 2. Verify exact chained RustEMX x RustSpice adjoint vs central FD
-    print("=== [2/4] Verifying Chained RustEMX x RustSpice Analytical Adjoint vs Central FD ===")
+    # 2. Verify exact chained RustEMS x RustSpice adjoint vs central FD
+    print("=== [2/4] Verifying Chained RustEMS x RustSpice Analytical Adjoint vs Central FD ===")
     em_chk = ctx.solve_all_em(baseline_p, 1.0, 55.0, 3, with_adjoint=True)
     sp_chk = ctx.run_rustspice(baseline_p, {k: v["s2p"] for k, v in em_chk.items()}, 1.0, 55.0, 3, adjoint=True, tag="adj_chk")
     adj_verify = verify_chained_adjoint_oracle(ctx, baseline_p, em_chk, sp_chk)
@@ -964,7 +964,7 @@ def main() -> int:
     }
 
     summary = {
-        "schema": "rustemx.rsi_summary.v1",
+        "schema": "rustems.rsi_summary.v1",
         "total_iterations": iter_count,
         "rsi_wall_s": round(rsi_wall_s, 3),
         "ms_per_iter": round(rsi_wall_s / max(iter_count, 1) * 1e3, 2),
