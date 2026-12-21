@@ -19,7 +19,7 @@ use crate::matrix::{CMat, NetworkData, s_to_y, y_to_s};
 /// Configuration for Vector Fitting macromodel synthesis.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct VectorFitConfig {
-    /// Number of rational poles (even number recommended for complex-conjugate pairs).
+    /// Maximum rational order. Odd orders include a real starting pole.
     pub num_poles: usize,
     /// Number of pole-relocation iterations (typically `6..=12`).
     pub iterations: usize,
@@ -34,7 +34,7 @@ impl Default for VectorFitConfig {
         Self {
             num_poles: 12,
             iterations: 10,
-            target_rms: 2.5e-3,
+            target_rms: 1.0e-3,
             enforce_passivity: true,
         }
     }
@@ -74,7 +74,7 @@ pub struct RationalModel {
     pub rms_error: f64,
     /// Worst singular value verified across $[0, \infty)$ (Hamiltonian + broadband audit).
     pub max_broadband_sv: f64,
-    /// Exact algebraic Hamiltonian passivity certificate (`true` iff zero purely imaginary eigs).
+    /// Hamiltonian passivity certificate, excluding unit-reflection DC endpoint roots.
     pub hamiltonian_passive: bool,
     /// Count of purely imaginary eigenvalues of the $2M \times 2M$ Hamiltonian matrix $\mathcal{M}$.
     pub imag_eig_count: usize,
@@ -82,13 +82,44 @@ pub struct RationalModel {
     pub sparse_grid_warning: Option<String>,
 }
 
+// A weak cross-port residue can still be many decades below the
+// capacitive stamp of the slowest state at the high end of an RF sweep.
+// Factor the gain through unity-ohm algebraic nodes. Powers of two leave
+// the product exact, add no poles and keep each stage near unit scale.
+fn wave_gain(out: &mut String, name: &str, port: usize, control: &str, mut gain: f64) {
+    if gain == 0.0 {
+        return;
+    }
+    let mut source = control.to_owned();
+    let mut stage = 0;
+    while gain.abs() < 1.0 / 1024.0 {
+        stage += 1;
+        let node = format!("att_{name}_{stage}");
+        let _ = writeln!(out, "R{node} {node} gnd 1.0");
+        let _ = writeln!(out, "G{node} gnd {node} {source} gnd 9.765625e-4");
+        gain *= 1024.0;
+        source = node;
+    }
+    let _ = writeln!(out, "G{name} gnd b_{port} {source} gnd {gain:.16e}");
+}
+
 impl RationalModel {
     /// Evaluates the fitted scattering matrix $S(j\omega)$ at `freq_hz`.
     #[must_use]
     pub fn eval_s(&self, freq_hz: f64) -> CMat {
         let s = Complex64::new(0.0, 2.0 * PI * freq_hz);
+        let mut out = self.dynamic_response(s);
+        for (v, d) in out.data.iter_mut().zip(&self.d_matrix.data) {
+            *v += d;
+        }
+        out
+    }
+
+    // Sum the strictly proper part before adding D. Use the same order
+    // when eliminating D so that a zero DC transfer cancels bit-for-bit.
+    fn dynamic_response(&self, s: Complex64) -> CMat {
         let n = self.num_ports;
-        let mut out = self.d_matrix.clone();
+        let mut out = CMat::zeros(n);
         for (m, &p) in self.poles.iter().enumerate() {
             let inv = Complex64::new(1.0, 0.0) / (s - p);
             let rm = &self.residues[m];
@@ -101,9 +132,16 @@ impl RationalModel {
         out
     }
 
+    fn constrain_dc(&mut self, target: &CMat) {
+        let dynamic = self.dynamic_response(Complex64::default());
+        for (k, d) in self.d_matrix.data.iter_mut().enumerate() {
+            *d = Complex64::new(target.data[k].re - dynamic.data[k].re, 0.0);
+        }
+    }
+
     /// Exports a strictly passive broadband SPICE `.subckt` macromodel consumable by
     /// `RustSpice` `.ac` and `.tran` using admittance-domain real-pole RC / complex-pair
-    /// RLC companion state-space synthesis (controlled current sources + 1 F state capacitors).
+    /// state-space synthesis with frequency-normalized state variables.
     pub fn to_spice_subckt(&self, subckt_name: &str) -> Result<String> {
         let n = self.num_ports;
         let mut out = String::new();
@@ -140,36 +178,33 @@ impl RationalModel {
         //   1. Resistor R_port_i = Z0_i from p_i to node `vb_i`, where V(vb_i) = 2*sqrt(Z0_i)*b_i.
         //      Then current entering p_i is (v_i - 2*sqrt(Z0_i)*b_i)/Z0_i = (a_i - b_i)/sqrt(Z0_i). EXACT!
         //   2. Node `a_i` has 1 Ohm resistor to gnd and VCCS driving a_i = v_i/sqrt(Z0_i) - b_i!
-        //   3. For each real pole p_m = -alpha (alpha > 0): state node `x_m_j` with C=1 F, R=1/alpha
-        //      driven by G_in = a_j => X_m_j(s) = a_j / (s + alpha) = a_j / (s - p_m). EXACT!
-        //   4. For each conjugate pair p = -a + j*w, p* = -a - j*w (a > 0, w > 0):
-        //      Two coupled real state capacitors C=1 F (`xr`, `xi`) with:
-        //        d(xr)/dt = -a*xr - w*xi + a_j
-        //        d(xi)/dt =  w*xr - a*xi
-        //      Then (s + a) Xr + w Xi = A_j, (s + a) Xi - w Xr = 0
-        //        => Xr + j Xi = A_j / (s + a - j w) = A_j / (s - p)
-        //        => 2 Re[ R * (Xr + j Xi) ] = 2 (Re(R)*Xr - Im(R)*Xi). EXACT AND 100% REAL!
+        //   3. Normalize each pole by k = |p|. For a real pole x = k*a/(s+alpha).
+        //      For a conjugate pair, (s+alpha)*xr + beta*xi = k*a and
+        //      (s+alpha)*xi - beta*xr = 0. Output 2*(Re(R)*xr-Im(R)*xi)/k.
+        //      Divide both state equations by k so no conductance scales with Hz.
         for i in 0..n {
             let p = i + 1;
             let z0 = self.z0_ohm[i];
             let sq = z0.sqrt();
             // Port Norton interface
-            let _ = writeln!(out, "Rport_{p} p{p} vb_{p} {z0:.9e}");
-            let _ = writeln!(out, "Eb_{p} vb_{p} gnd b_{p} gnd {:.9e}", 2.0 * sq);
+            let _ = writeln!(out, "Rport_{p} p{p} vb_{p} {z0:.16e}");
+            let _ = writeln!(out, "Eb_{p} vb_{p} gnd b_{p} gnd {:.16e}", 2.0 * sq);
             // Incident wave node a_p = v_p / sqrt(Z0) - b_p (1 Ohm shunt -> V = I)
             let _ = writeln!(out, "Ra_{p} a_{p} gnd 1.0");
-            let _ = writeln!(out, "Gav_{p} gnd a_{p} p{p} gnd {:.9e}", 1.0 / sq);
+            let _ = writeln!(out, "Gav_{p} gnd a_{p} p{p} gnd {:.16e}", 1.0 / sq);
             let _ = writeln!(out, "Gab_{p} a_{p} gnd b_{p} gnd 1.0");
             // Reflected wave node b_p (1 Ohm shunt -> V = I_b)
             let _ = writeln!(out, "Rb_{p} b_{p} gnd 1.0");
             for j in 0..n {
                 let d_ij = self.d_matrix.get(i, j).re;
-                if d_ij.abs() > 1.0e-15 {
-                    let _ = writeln!(
-                        out,
-                        "Gd_{p}_{} gnd b_{p} a_{} gnd {d_ij:.12e}",
-                        j + 1,
-                        j + 1
+                // Suppress feedthrough at the least-squares roundoff floor.
+                if d_ij.abs() > 1e-13 {
+                    wave_gain(
+                        &mut out,
+                        &format!("d_{p}_{}", j + 1),
+                        p,
+                        &format!("a_{}", j + 1),
+                        d_ij,
                     );
                 }
             }
@@ -180,67 +215,63 @@ impl RationalModel {
         let mut state_id = 0usize;
         while m < self.poles.len() {
             let p = self.poles[m];
-            let alpha = (-p.re).max(1.0);
-            if p.im.abs() < 1.0e-3 * alpha {
+            let alpha = -p.re;
+            let scale = p.norm();
+            if p.im == 0.0 {
                 // Real pole p = -alpha
                 state_id += 1;
                 for j in 0..n {
                     let jp = j + 1;
                     let node = format!("xr_{state_id}_{jp}");
-                    let _ = writeln!(out, "Cx_{state_id}_{jp} {node} gnd 1.0");
-                    let _ = writeln!(out, "Rx_{state_id}_{jp} {node} gnd {:.12e}", 1.0 / alpha);
+                    let _ = writeln!(out, "Cx_{state_id}_{jp} {node} gnd {:.16e}", 1.0 / scale);
+                    let _ = writeln!(out, "Rx_{state_id}_{jp} {node} gnd {:.16e}", scale / alpha);
                     let _ = writeln!(out, "Gin_{state_id}_{jp} gnd {node} a_{jp} gnd 1.0");
                     for i in 0..n {
-                        let r_ij = self.residues[m].get(i, j).re;
-                        if r_ij.abs() > 1.0e-15 {
-                            let _ = writeln!(
-                                out,
-                                "Gout_{state_id}_{}_{jp} gnd b_{} {node} gnd {r_ij:.12e}",
-                                i + 1,
-                                i + 1
-                            );
-                        }
+                        let r_ij = self.residues[m].get(i, j).re / scale;
+                        wave_gain(
+                            &mut out,
+                            &format!("out_{state_id}_{}_{jp}", i + 1),
+                            i + 1,
+                            &node,
+                            r_ij,
+                        );
                     }
                 }
                 m += 1;
             } else {
                 // Complex conjugate pair (m, m+1) with p = -alpha + j*w
-                let w = p.im;
+                let w = p.im / scale;
                 state_id += 1;
                 for j in 0..n {
                     let jp = j + 1;
                     let nr = format!("xcr_{state_id}_{jp}");
                     let ni = format!("xci_{state_id}_{jp}");
-                    // d(xr)/dt = -alpha*xr - w*xi + a_j
-                    let _ = writeln!(out, "Ccr_{state_id}_{jp} {nr} gnd 1.0");
-                    let _ = writeln!(out, "Rcr_{state_id}_{jp} {nr} gnd {:.12e}", 1.0 / alpha);
+                    let _ = writeln!(out, "Ccr_{state_id}_{jp} {nr} gnd {:.16e}", 1.0 / scale);
+                    let _ = writeln!(out, "Rcr_{state_id}_{jp} {nr} gnd {:.16e}", scale / alpha);
                     let _ = writeln!(out, "Gcr_in_{state_id}_{jp} gnd {nr} a_{jp} gnd 1.0");
-                    let _ = writeln!(out, "Gcr_cp_{state_id}_{jp} {nr} gnd {ni} gnd {w:.12e}");
-                    // d(xi)/dt = +w*xr - alpha*xi
-                    let _ = writeln!(out, "Cci_{state_id}_{jp} {ni} gnd 1.0");
-                    let _ = writeln!(out, "Rci_{state_id}_{jp} {ni} gnd {:.12e}", 1.0 / alpha);
-                    let _ = writeln!(out, "Gci_cp_{state_id}_{jp} gnd {ni} {nr} gnd {w:.12e}");
+                    let _ = writeln!(out, "Gcr_cp_{state_id}_{jp} {nr} gnd {ni} gnd {w:.16e}");
+                    let _ = writeln!(out, "Cci_{state_id}_{jp} {ni} gnd {:.16e}", 1.0 / scale);
+                    let _ = writeln!(out, "Rci_{state_id}_{jp} {ni} gnd {:.16e}", scale / alpha);
+                    let _ = writeln!(out, "Gci_cp_{state_id}_{jp} gnd {ni} {nr} gnd {w:.16e}");
 
                     for i in 0..n {
-                        let r_ij = self.residues[m].get(i, j);
+                        let r_ij = self.residues[m].get(i, j) / scale;
                         let c_re = 2.0 * r_ij.re;
                         let c_im = -2.0 * r_ij.im;
-                        if c_re.abs() > 1.0e-15 {
-                            let _ = writeln!(
-                                out,
-                                "Gcout_r_{state_id}_{}_{jp} gnd b_{} {nr} gnd {c_re:.12e}",
-                                i + 1,
-                                i + 1
-                            );
-                        }
-                        if c_im.abs() > 1.0e-15 {
-                            let _ = writeln!(
-                                out,
-                                "Gcout_i_{state_id}_{}_{jp} gnd b_{} {ni} gnd {c_im:.12e}",
-                                i + 1,
-                                i + 1
-                            );
-                        }
+                        wave_gain(
+                            &mut out,
+                            &format!("cout_r_{state_id}_{}_{jp}", i + 1),
+                            i + 1,
+                            &nr,
+                            c_re,
+                        );
+                        wave_gain(
+                            &mut out,
+                            &format!("cout_i_{state_id}_{}_{jp}", i + 1),
+                            i + 1,
+                            &ni,
+                            c_im,
+                        );
                     }
                 }
                 m += 2;
@@ -252,19 +283,115 @@ impl RationalModel {
     }
 }
 
+/// Extrapolate the even real part in f². A nearly quadrature transfer
+/// whose real intercept vanishes is reactive, not a DC path. Use a measured
+/// DC matrix instead when topology or very weak conductive paths are known.
+pub fn infer_dc(net: &NetworkData) -> Result<CMat> {
+    let n = net.num_ports;
+    validate_samples(net)?;
+    let f0 = net.frequencies_hz[0];
+    let f1 = net.frequencies_hz[1];
+    let ratio = if f1 > f0 {
+        f0 * f0 / (f1 * f1 - f0 * f0)
+    } else {
+        0.0
+    };
+    let mut dc = CMat::zeros(n);
+    for i in 0..n {
+        for j in i..n {
+            let v = net.s_matrices[0].get(i, j);
+            let mut r = v.re + ratio * (v.re - net.s_matrices[1].get(i, j).re);
+            if i != j && f0 > 0.0 && v.re.abs() < 0.1 * v.im.abs() && r.abs() < 0.05 * v.im.abs() {
+                r = 0.0;
+            }
+            dc.set(i, j, r.into());
+            dc.set(j, i, r.into());
+        }
+    }
+    let sv = dc.max_singular_value()?;
+    if sv > 1.0 {
+        // A uniform projection cannot reconnect disconnected islands.
+        for value in &mut dc.data {
+            *value /= sv;
+        }
+    }
+    Ok(dc)
+}
+
 /// Fits a multi-port [`NetworkData`] scattering sweep with Gustavsen Vector Fitting and
 /// broadband passivity enforcement, automatically selecting the cleanest minimal pole order
 /// up to `cfg.num_poles` so smooth passives never suffer out-of-band Froissart doublets.
 pub fn vector_fit_network(net: &NetworkData, cfg: &VectorFitConfig) -> Result<RationalModel> {
-    let nf = net.frequencies_hz.len();
-    let n = net.num_ports;
-    if nf < 2 || n == 0 {
+    // Extrapolate only when samples extend close to DC. A narrow-band trace
+    // does not determine the DC topology. Callers with a mesh use the explicit API.
+    let dc = if net.frequencies_hz.len() >= 2
+        && net.frequencies_hz[0] <= 0.01 * net.frequencies_hz[net.frequencies_hz.len() - 1]
+    {
+        Some(infer_dc(net)?)
+    } else {
+        None
+    };
+    fit_orders(net, cfg, dc.as_ref())
+}
+
+/// Fit a reciprocal network subject to an exact real, passive S(0) constraint.
+pub fn vector_fit_with_dc(
+    net: &NetworkData,
+    cfg: &VectorFitConfig,
+    dc: &CMat,
+) -> Result<RationalModel> {
+    if dc.n != net.num_ports
+        || dc.data.len() != dc.n * dc.n
+        || dc.data.iter().any(|v| !v.re.is_finite() || v.im != 0.0)
+        || dc.reciprocity_error() > 1e-12
+        || dc.max_singular_value()? > 1.0 + 1e-12
+    {
         return Err(NetworkError::Coded {
-            code: "EMS_VF_INPUT",
-            message: "Vector Fitting requires >= 1 port and >= 2 frequency points".into(),
+            code: "EMS_VF_DC",
+            message: "expected a real, reciprocal, passive DC S matrix with matching ports".into(),
         });
     }
-    let sparse_grid_warning = if nf < 2 * cfg.num_poles {
+    fit_orders(net, cfg, Some(dc))
+}
+
+fn validate_samples(net: &NetworkData) -> Result<()> {
+    let n = net.num_ports;
+    if n == 0
+        || net.frequencies_hz.len() < 2
+        || net.s_matrices.len() != net.frequencies_hz.len()
+        || net.z0_ohm.len() != n
+        || net.z0_ohm.iter().any(|z| !z.is_finite() || *z <= 0.0)
+        || net
+            .frequencies_hz
+            .iter()
+            .any(|f| !f.is_finite() || *f < 0.0)
+        || net.frequencies_hz.windows(2).any(|w| w[0] >= w[1])
+        || net.s_matrices.iter().any(|s| {
+            s.n != n || s.data.len() != n.saturating_mul(n) || s.data.iter().any(|v| !v.is_finite())
+        })
+    {
+        return Err(NetworkError::Coded {
+            code: "EMS_VF_INPUT",
+            message: "expected at least two increasing frequencies and finite, complete S matrices with positive reference impedances".into(),
+        });
+    }
+    Ok(())
+}
+
+fn fit_orders(
+    net: &NetworkData,
+    cfg: &VectorFitConfig,
+    dc: Option<&CMat>,
+) -> Result<RationalModel> {
+    let nf = net.frequencies_hz.len();
+    validate_samples(net)?;
+    if cfg.num_poles == 0 {
+        return Err(NetworkError::Coded {
+            code: "EMS_VF_INPUT",
+            message: "the pole budget must be positive".into(),
+        });
+    }
+    let sparse_grid_warning = if nf < cfg.num_poles.saturating_mul(2) {
         Some(format!(
             "EMS_VF_SPARSE_GRID: frequency grid has {nf} samples (< 2 * {} requested poles); auto-capping pole order to prevent inter-sample overfitting",
             cfg.num_poles
@@ -272,49 +399,50 @@ pub fn vector_fit_network(net: &NetworkData, cfg: &VectorFitConfig) -> Result<Ra
     } else {
         None
     };
-    let safe_max_poles = if nf < 2 * cfg.num_poles {
+    let safe_max_poles = if nf < cfg.num_poles.saturating_mul(2) {
         (nf.saturating_sub(1)).max(2).min(cfg.num_poles)
     } else {
         cfg.num_poles
     };
-    let max_m = (safe_max_poles.max(2).min((2 * nf).saturating_sub(1))) & !1;
-    let mut candidate_orders: Vec<usize> = Vec::new();
-    let mut ord = 2usize;
-    while ord < max_m {
-        candidate_orders.push(ord);
-        ord += 2;
-    }
-    candidate_orders.push(max_m);
-
+    let max_m = safe_max_poles.min((2 * nf).saturating_sub(1));
     let mut best: Option<RationalModel> = None;
-    for m_poles in candidate_orders {
-        let mut model = vector_fit_fixed_order(net, cfg, m_poles)?;
+    for m_poles in 1..=max_m {
+        let mut model = match vector_fit_fixed_order(net, cfg, m_poles, dc) {
+            Ok(model) => model,
+            // A rank deficient order must not discard a valid earlier fit.
+            Err(NetworkError::Coded {
+                code: "EMS_NET_NONFINITE",
+                ..
+            }) => continue,
+            Err(e) => return Err(e),
+        };
         model.sparse_grid_warning.clone_from(&sparse_grid_warning);
         let passive_ok = !cfg.enforce_passivity
-            || (model.hamiltonian_passive && model.max_broadband_sv <= 1.0 + 1.0e-6);
-        if passive_ok && model.rms_error <= cfg.target_rms {
+            || (model.hamiltonian_passive && model.max_broadband_sv <= 1.0 + 1.0e-9);
+        if !passive_ok || !model.rms_error.is_finite() {
+            continue;
+        }
+        if model.rms_error <= cfg.target_rms {
             return Ok(model);
         }
-        let replace = match &best {
-            None => true,
-            Some(prev) => {
-                let prev_ok = !cfg.enforce_passivity
-                    || (prev.hamiltonian_passive && prev.max_broadband_sv <= 1.0 + 1.0e-6);
-                (passive_ok && !prev_ok)
-                    || (passive_ok == prev_ok && model.rms_error < prev.rms_error)
-            }
-        };
-        if replace {
+        if best
+            .as_ref()
+            .is_none_or(|prev| model.rms_error < prev.rms_error)
+        {
             best = Some(model);
         }
     }
-    Ok(best.expect("at least one candidate order evaluated"))
+    best.ok_or_else(|| NetworkError::Coded {
+        code: "EMS_VF_PASSIVITY",
+        message: "no stable passive candidate within the requested pole budget".into(),
+    })
 }
 
 fn vector_fit_fixed_order(
     net: &NetworkData,
     cfg: &VectorFitConfig,
     m_poles: usize,
+    dc: Option<&CMat>,
 ) -> Result<RationalModel> {
     let n = net.num_ports;
     let n_pairs = m_poles / 2;
@@ -327,6 +455,9 @@ fn vector_fit_fixed_order(
     // Initialize moderately damped complex-conjugate starting poles linearly spaced across [w_min_n, 1.0]
     // in normalized O(1) frequency coordinates so the QR/LS matrices stay O(1) conditioned!
     let mut poles_n: Vec<Complex64> = Vec::with_capacity(m_poles);
+    if !m_poles.is_multiple_of(2) {
+        poles_n.push(Complex64::new(-1.0, 0.0));
+    }
     for k in 0..n_pairs {
         let frac = if n_pairs == 1 {
             0.5
@@ -346,7 +477,6 @@ fn vector_fit_fixed_order(
             pairs.push((i, j));
         }
     }
-    let n_chan = pairs.len();
     let s_vals_n: Vec<Complex64> = net
         .frequencies_hz
         .iter()
@@ -359,94 +489,37 @@ fn vector_fit_fixed_order(
         poles_n = new_poles;
     }
 
-    // Final residue + D fit with iterative localized passivity enforcement (Gustavsen-Semlyen):
-    // any frequency in [0, 3*f_max] violating sigma_max(S) > 1 gets added as a projected passive
-    // target sample rather than globally scaling down the entire passband!
-    let mut extra_constraints: Vec<(Complex64, CMat, f64)> = Vec::new();
-    let fit_from_constraints = |extra: &[(Complex64, CMat, f64)]| -> Result<RationalModel> {
-        let (mut residues_n, mut d_matrix) =
-            fit_residues_and_d(&s_vals_n, net, &pairs, &poles_n, extra)?;
-        // Enforce exact reciprocity (S = S^T) and real symmetric D
-        for i in 0..n {
-            for j in (i + 1)..n {
-                let d_avg = (d_matrix.get(i, j) + d_matrix.get(j, i)) * 0.5;
-                d_matrix.set(i, j, Complex64::new(d_avg.re, 0.0));
-                d_matrix.set(j, i, Complex64::new(d_avg.re, 0.0));
-                for rm in &mut residues_n {
-                    let r_avg = (rm.get(i, j) + rm.get(j, i)) * 0.5;
-                    rm.set(i, j, r_avg);
-                    rm.set(j, i, r_avg);
-                }
-            }
-            d_matrix.set(i, i, Complex64::new(d_matrix.get(i, i).re, 0.0));
+    let (mut residues, d_matrix) = fit_residues_and_d(&s_vals_n, net, &pairs, &poles_n, dc)?;
+    for rm in &mut residues {
+        for v in &mut rm.data {
+            *v *= w_scale;
         }
-        // Un-normalize poles and residues back to rad/s
-        let poles: Vec<Complex64> = poles_n.iter().map(|&p| p * w_scale).collect();
-        let residues: Vec<CMat> = residues_n
-            .into_iter()
-            .map(|mut rm| {
-                for v in &mut rm.data {
-                    *v *= w_scale;
-                }
-                rm
-            })
-            .collect();
-        Ok(RationalModel {
-            num_ports: n,
-            z0_ohm: net.z0_ohm.clone(),
-            poles,
-            residues,
-            d_matrix,
-            rms_error: 0.0,
-            max_broadband_sv: 0.0,
-            hamiltonian_passive: false,
-            imag_eig_count: 0,
-            sparse_grid_warning: None,
-        })
-    };
-
-    let mut model = fit_from_constraints(&extra_constraints)?;
-    let (mut max_sv, mut worst_f) = evaluate_broadband_max_sv_loc(&model, f_max)?;
-    if cfg.enforce_passivity {
-        // Stage 1: Fast localized Gustavsen-Semlyen sample constraints for gross in-band/out-of-band peaks
-        if max_sv > 1.0 + 1.0e-5 {
-            for _pass_iter in 0..6 {
-                if max_sv <= 1.0 + 1.0e-5 {
-                    break;
-                }
-                if let Some(fv) = worst_f {
-                    let s_viol = model.eval_s(fv);
-                    let s_proj = project_cmat_passive(&s_viol, 0.999_85);
-                    extra_constraints.push((
-                        Complex64::new(0.0, (2.0 * PI * fv) / w_scale),
-                        s_proj,
-                        1.5,
-                    ));
-                } else {
-                    let s_proj = project_cmat_passive(&model.d_matrix, 0.999_5);
-                    extra_constraints.push((Complex64::new(0.0, 20.0), s_proj, 1.5));
-                }
-                model = fit_from_constraints(&extra_constraints)?;
-                let (sv, wf) = evaluate_broadband_max_sv_loc(&model, f_max)?;
-                max_sv = sv;
-                worst_f = wf;
-            }
-        }
-        // Stage 2: Exact 2M x 2M Algebraic Hamiltonian Matrix Passivity Verification &
-        // First-Order Residue Perturbation (Grivet-Talocia 2004 / Gustavsen 2006) —
-        // eliminates ALL purely imaginary Hamiltonian eigenvalues on the entire [0, +inf) axis!
-        let ham_rep = enforce_hamiltonian_passivity(&mut model, &s_vals_n, &pairs, w_scale)?;
-        model.hamiltonian_passive = ham_rep.passive;
-        model.imag_eig_count = ham_rep.imag_eig_count;
-        let (bb_sv, _) = evaluate_broadband_max_sv_loc(&model, f_max)?;
-        max_sv = bb_sv.max(ham_rep.max_violation_sv);
-    } else {
-        let ham_rep = check_hamiltonian_passivity(&model)?;
-        model.hamiltonian_passive = ham_rep.passive;
-        model.imag_eig_count = ham_rep.imag_eig_count;
-        max_sv = max_sv.max(ham_rep.max_violation_sv);
     }
-    model.max_broadband_sv = max_sv;
+    let mut model = RationalModel {
+        num_ports: n,
+        z0_ohm: net.z0_ohm.clone(),
+        poles: poles_n.iter().map(|&p| p * w_scale).collect(),
+        residues,
+        d_matrix,
+        rms_error: 0.0,
+        max_broadband_sv: 0.0,
+        hamiltonian_passive: false,
+        imag_eig_count: 0,
+        sparse_grid_warning: None,
+    };
+    if let Some(target) = dc {
+        model.constrain_dc(target);
+    }
+    let report = if cfg.enforce_passivity {
+        enforce_hamiltonian_passivity(&mut model, &s_vals_n, &pairs, w_scale, dc)?
+    } else {
+        check_hamiltonian_passivity(&model)?
+    };
+    model.hamiltonian_passive = report.passive;
+    model.imag_eig_count = report.imag_eig_count;
+    model.max_broadband_sv = evaluate_broadband_max_sv_loc(&model, f_max)?
+        .0
+        .max(report.max_violation_sv);
 
     // Compute final RMS error across training points
     let mut sq_err = 0.0_f64;
@@ -460,7 +533,6 @@ fn vector_fit_fixed_order(
         }
     }
     model.rms_error = (sq_err / (count.max(1) as f64)).sqrt();
-    let _ = n_chan;
     Ok(model)
 }
 
@@ -530,7 +602,8 @@ pub fn check_hamiltonian_passivity(model: &RationalModel) -> Result<HamiltonianP
     let n = model.num_ports;
     let m = model.poles.len();
     let d_max_sv = model.d_matrix.max_singular_value()?;
-    let dc_max_sv = model.eval_s(0.0).max_singular_value()?;
+    let dc = model.eval_s(0.0);
+    let dc_max_sv = dc.max_singular_value()?;
     if d_max_sv >= 1.0 - 1.0e-7 {
         return Ok(HamiltonianPassivityReport {
             passive: false,
@@ -583,13 +656,37 @@ pub fn check_hamiltonian_passivity(model: &RationalModel) -> Result<HamiltonianP
         }
     }
 
-    let eigs = ham.eigenvalues::<c64>();
+    let mut eigs = ham.eigenvalues::<c64>();
+    // A floating island reflects its common mode perfectly at DC. Each
+    // unit singular value at zero contributes a double root of det(I-S*S)
+    // there. Deflate only those endpoint roots, leaving the Hamiltonian
+    // and every nonzero-frequency crossing at the original gain.
+    let mut endpoint_roots = 0;
+    if (dc_max_sv - 1.0).abs() <= 1e-12 {
+        let s0 = Mat::from_fn(n, n, |i, j| dc.get(i, j).re);
+        let svd = s0.thin_svd();
+        endpoint_roots = 2
+            * (0..n)
+                .filter(|&i| (svd.s_diagonal().read(i) - 1.0).abs() <= 1e-12)
+                .count();
+        eigs.sort_by(|x, y| x.re.hypot(x.im).total_cmp(&y.re.hypot(y.im)));
+    }
     let mut imag_eig_count = 0usize;
     let mut cross_freqs_hz: Vec<f64> = Vec::new();
-    for ev in &eigs {
+    for (index, ev) in eigs.iter().enumerate() {
+        // A double root can split by O(sqrt(epsilon)) under rounding.
+        // Confirm that the interval down to DC has no measurable gain.
+        if index < endpoint_roots && ev.re.hypot(ev.im) < 1e-5 {
+            let f = ev.re.hypot(ev.im) * w_scale / (2.0 * PI);
+            if model.eval_s(0.5 * f).max_singular_value()? <= 1.0 + 1e-12
+                && model.eval_s(f).max_singular_value()? <= 1.0 + 1e-12
+            {
+                continue;
+            }
+        }
         let re_abs = ev.re.abs();
         let im_abs = ev.im.abs();
-        if re_abs <= 1.0e-6 * im_abs.max(1.0) {
+        if re_abs <= 1.0e-7 * im_abs.max(1.0e-3) {
             imag_eig_count += 1;
             if ev.im >= -1.0e-9 {
                 let f_hz = (ev.im.max(0.0) * w_scale) / (2.0 * PI);
@@ -686,27 +783,44 @@ pub fn check_hamiltonian_passivity(model: &RationalModel) -> Result<HamiltonianP
 
 /// Iteratively perturbs residues via first-order singular-value sensitivity (Grivet-Talocia 2004 /
 /// Gustavsen 2006) weighted by the training least-squares Gram metric until the exact $2(MN)\times 2(MN)$
-/// Hamiltonian matrix $\mathcal{M}$ has ZERO purely imaginary eigenvalues on $[0, \infty)$.
+/// Hamiltonian matrix has no remaining positive-frequency crossings.
 fn enforce_hamiltonian_passivity(
     model: &mut RationalModel,
     s_vals_n: &[Complex64],
     pairs: &[(usize, usize)],
     w_scale: f64,
+    target: Option<&CMat>,
 ) -> Result<HamiltonianPassivityReport> {
     let n = model.num_ports;
     let m = model.poles.len();
     let n_chan = pairs.len();
     let inv_w = 1.0 / w_scale.max(1.0);
-
-    // 1. Guarantee strict asymptotic passivity sigma_max(D) <= 0.9995 so R = D^T D - I is well-conditioned
-    let d_sv = model.d_matrix.max_singular_value()?;
-    if d_sv > 0.9995 {
-        model.d_matrix = project_cmat_passive(&model.d_matrix, 0.9995);
+    if target.is_none() && model.d_matrix.max_singular_value()? > 0.99999 {
+        // An exactly lossless mode can touch the unit circle at *every*
+        // frequency. Shrinking just D displaces that circle and creates a
+        // new violation over half the band. Scale only the unconstrained
+        // case when the entire response is already passive to roundoff.
+        let (peak, _) = evaluate_broadband_max_sv_loc(model, w_scale / (2.0 * PI))?;
+        if peak <= 1.0 + 1e-7 {
+            for matrix in std::iter::once(&mut model.d_matrix).chain(&mut model.residues) {
+                for x in &mut matrix.data {
+                    *x *= 0.999_999 / peak;
+                }
+            }
+        } else {
+            model.d_matrix = project_cmat_passive(&model.d_matrix, 0.99999);
+        }
     }
-
-    // 2. Build shared per-channel Gram matrix G = A_res^T A_res + lambda I in normalized coordinates
     let poles_n: Vec<Complex64> = model.poles.iter().map(|&p| p * inv_w).collect();
-    let phi_train = build_real_pole_basis(s_vals_n, &poles_n);
+    let zero = if target.is_some() {
+        build_real_pole_basis(&[Complex64::default()], &poles_n)
+    } else {
+        vec![Complex64::default(); m]
+    };
+    let mut phi_train = build_real_pole_basis(s_vals_n, &poles_n);
+    for (i, p) in phi_train.iter_mut().enumerate() {
+        *p -= zero[i % m];
+    }
     let nf = s_vals_n.len();
     let mut gram = Mat::<f64>::zeros(m, m);
     for c1 in 0..m {
@@ -722,14 +836,14 @@ fn enforce_hamiltonian_passivity(
         }
     }
     let tr_avg = (0..m).map(|i| gram.read(i, i)).sum::<f64>() / (m.max(1) as f64);
-    let reg = (1.0e-8 * tr_avg).max(1.0e-12);
+    let reg = (1.0e-12 * tr_avg).max(1.0e-12);
     for i in 0..m {
         gram.write(i, i, gram.read(i, i) + reg);
     }
     let gram_inv = gram.partial_piv_lu().inverse();
 
     let n_vars = n_chan * m;
-    for _iter in 0..24 {
+    for _iter in 0..48 {
         let rep = check_hamiltonian_passivity(model)?;
         if rep.passive {
             return Ok(rep);
@@ -739,11 +853,11 @@ fn enforce_hamiltonian_passivity(
         let mut h_rows: Vec<Vec<f64>> = Vec::new();
         let mut rhs_vals: Vec<f64> = Vec::new();
         for &fv in &rep.violation_freqs_hz {
-            if !fv.is_finite() {
-                model.d_matrix = project_cmat_passive(&model.d_matrix, 0.999);
-                continue;
-            }
-            let s_mat = model.eval_s(fv);
+            let s_mat = if fv.is_finite() {
+                model.eval_s(fv)
+            } else {
+                model.d_matrix.clone()
+            };
             let mut fm = Mat::<c64>::zeros(n, n);
             for r in 0..n {
                 for col in 0..n {
@@ -756,10 +870,24 @@ fn enforce_hamiltonian_passivity(
             let sval = svd.s_diagonal();
             let v = svd.v();
             let s_norm = Complex64::new(0.0, (2.0 * PI * fv) * inv_w);
-            let phi_v = build_real_pole_basis(&[s_norm], &poles_n);
+            let mut phi_v = if fv.is_finite() {
+                build_real_pole_basis(&[s_norm], &poles_n)
+            } else {
+                vec![Complex64::default(); m]
+            };
+            for (p, z) in phi_v.iter_mut().zip(&zero) {
+                *p -= z;
+            }
+            let cap = if fv.is_infinite() {
+                0.99999
+            } else if target.is_some() {
+                1.0 - 1e-6 * (s_norm.im * 20.0).powi(2).min(1.0)
+            } else {
+                0.99999
+            };
             for k in 0..n {
                 let sig = sval.read(k).re.abs();
-                if sig <= 0.999_85 {
+                if sig <= cap {
                     continue;
                 }
                 let mut h_row = vec![0.0_f64; n_vars];
@@ -778,21 +906,11 @@ fn enforce_hamiltonian_passivity(
                     }
                 }
                 h_rows.push(h_row);
-                rhs_vals.push(0.999_7 - sig);
+                rhs_vals.push(cap - sig);
             }
         }
         if h_rows.is_empty() {
-            // Tiny grazing violation — gentle uniform shrink
-            let scale = 0.999_7 / rep.max_violation_sv.max(1.0);
-            for v in &mut model.d_matrix.data {
-                *v *= scale;
-            }
-            for rm in &mut model.residues {
-                for v in &mut rm.data {
-                    *v *= scale;
-                }
-            }
-            continue;
+            break;
         }
 
         // Compute W^{-1} H^T where W^{-1} is block-diagonal with blocks `gram_inv`!
@@ -811,33 +929,20 @@ fn enforce_hamiltonian_passivity(
             }
         }
 
-        // Dual matrix M_dual = H W^{-1} H^T (k_c x k_c)
-        let mut dual = Mat::<f64>::zeros(k_c, k_c);
-        let mut rhs_m = Mat::<f64>::zeros(k_c, 1);
-        for a in 0..k_c {
-            rhs_m.write(a, 0, rhs_vals[a]);
-            for b in a..k_c {
-                let mut dot = 0.0_f64;
-                for i in 0..n_vars {
-                    dot += h_rows[a][i] * winv_ht[b][i];
-                }
-                dual.write(a, b, dot);
-                dual.write(b, a, dot);
-            }
-        }
-        let dual_tr = (0..k_c).map(|i| dual.read(i, i)).sum::<f64>() / (k_c as f64);
-        let dual_reg = (1.0e-8 * dual_tr).max(1.0e-15);
-        for i in 0..k_c {
-            dual.write(i, i, dual.read(i, i) + dual_reg);
-        }
-        let mu = dual.qr().solve_lstsq(&rhs_m);
-
-        // Minimum-distortion residue step: dc = W^{-1} H^T mu
+        // Successive minimum-norm projections onto the linearized half spaces.
+        // Forcing all inequalities to equality produced enormous corrections for
+        // nearly parallel constraints (e.g. adjacent common-mode crossings).
         let mut dc = vec![0.0_f64; n_vars];
-        for ci in 0..k_c {
-            let m_val = mu.read(ci, 0);
-            for i in 0..n_vars {
-                dc[i] += winv_ht[ci][i] * m_val;
+        let dot = |x: &[f64], y: &[f64]| x.iter().zip(y).map(|(a, b)| a * b).sum::<f64>();
+        for _ in 0..8 {
+            for ci in 0..k_c {
+                let residual = rhs_vals[ci] - dot(&h_rows[ci], &dc);
+                let denom = dot(&h_rows[ci], &winv_ht[ci]);
+                if residual < 0.0 && denom > 1e-24 {
+                    for (step, dir) in dc.iter_mut().zip(&winv_ht[ci]) {
+                        *step += dir * residual / denom;
+                    }
+                }
             }
         }
 
@@ -867,21 +972,27 @@ fn enforce_hamiltonian_passivity(
                 }
             }
         }
+        if let Some(dc) = target {
+            // Recover D from the original target each time to avoid drift.
+            model.constrain_dc(dc);
+        }
     }
-
-    // Final safety fallback if extreme conditioning prevented full convergence
-    for _ in 0..6 {
-        let rep = check_hamiltonian_passivity(model)?;
-        if rep.passive {
-            return Ok(rep);
-        }
-        let scale = 0.999_5 / rep.max_violation_sv.max(1.0);
-        for v in &mut model.d_matrix.data {
-            *v *= scale;
-        }
-        for rm in &mut model.residues {
-            for v in &mut rm.data {
+    // Never scale a DC-constrained macromodel. An unsuccessful order is
+    // discarded by the adaptive search.
+    if target.is_none() {
+        for _ in 0..6 {
+            let rep = check_hamiltonian_passivity(model)?;
+            if rep.passive {
+                return Ok(rep);
+            }
+            let scale = 0.999_5 / rep.max_violation_sv.max(1.0);
+            for v in &mut model.d_matrix.data {
                 *v *= scale;
+            }
+            for rm in &mut model.residues {
+                for v in &mut rm.data {
+                    *v *= scale;
+                }
             }
         }
     }
@@ -1058,6 +1169,9 @@ fn vf_pole_relocation_step(
     let mut c_tilde = vec![0.0_f64; m];
     for i in 0..m {
         c_tilde[i] = sol.read(i, 0);
+        if !c_tilde[i].is_finite() {
+            return Ok(poles.to_vec());
+        }
     }
     let mut d_sigma = sol.read(m, 0);
     if !d_sigma.is_finite() || d_sigma.abs() < 1.0e-3 {
@@ -1093,89 +1207,73 @@ fn vf_pole_relocation_step(
     // Compute eigenvalues of real matrix H via faer eigendecomposition!
     let eigs = h_mat.eigenvalues::<c64>();
     let mut new_poles: Vec<Complex64> = Vec::with_capacity(m);
-    let mut k = 0usize;
-    while k < eigs.len() {
-        let ev = eigs[k];
+    // A real matrix has conjugate pairs, but the eigensolver need not
+    // return them next to each other. Never truncate a pair at odd order.
+    for ev in eigs {
         if !ev.re.is_finite() || !ev.im.is_finite() {
             return Ok(poles.to_vec());
         }
-        // Flip any RHP pole into strict LHP (Gustavsen stability enforcement in normalized O(1) units)
         let re = -ev.re.abs().max(1.0e-5);
-        if ev.im.abs() > 1.0e-3 * re.abs() {
-            let im = ev.im.abs();
-            new_poles.push(Complex64::new(re, im));
-            new_poles.push(Complex64::new(re, -im));
-            // Skip conjugate partner if adjacent
-            if k + 1 < eigs.len() && (eigs[k + 1].im + ev.im).abs() < 1.0e-3 * im.max(1.0e-6) {
-                k += 2;
-            } else {
-                k += 1;
-            }
-        } else {
+        if ev.im.abs() <= 1.0e-3 * re.abs() {
             new_poles.push(Complex64::new(re, 0.0));
-            k += 1;
+        } else if ev.im > 0.0 {
+            new_poles.push(Complex64::new(re, ev.im));
+            new_poles.push(Complex64::new(re, -ev.im));
         }
     }
-    new_poles.truncate(m);
-    while new_poles.len() < m {
-        new_poles.push(poles[new_poles.len()]);
+    if new_poles.len() != m {
+        return Ok(poles.to_vec());
     }
     Ok(new_poles)
 }
 
-/// Solves linear least squares for complex residues `R_m` and real feedthrough `D` given fixed poles
-/// plus optional weighted passivity-projection constraints `(s_norm, S_target, weight)`.
+// Eliminate D analytically: S(s) = S(0) + sum r_k [phi_k(s) - phi_k(0)].
+// The *same* basis is used for every passivity correction, including at infinity.
 fn fit_residues_and_d(
     s_vals: &[Complex64],
     net: &NetworkData,
     pairs: &[(usize, usize)],
     poles: &[Complex64],
-    extra: &[(Complex64, CMat, f64)],
+    dc: Option<&CMat>,
 ) -> Result<(Vec<CMat>, CMat)> {
     let m = poles.len();
     let nf = s_vals.len();
-    let ne = extra.len();
     let n = net.num_ports;
-    let mut all_s: Vec<Complex64> = Vec::with_capacity(nf + ne);
-    all_s.extend_from_slice(s_vals);
-    for (se, _, _) in extra {
-        all_s.push(*se);
-    }
-    let phi = build_real_pole_basis(&all_s, poles);
-    let total_f = nf + ne;
-
-    let mut a = Mat::<f64>::zeros(2 * total_f, m + 1);
-    for fi in 0..total_f {
-        let w = if fi < nf { 1.0 } else { extra[fi - nf].2 };
-        for col in 0..m {
-            let v = phi[fi * m + col] * w;
-            a.write(2 * fi, col, v.re);
-            a.write(2 * fi + 1, col, v.im);
+    let phi = build_real_pole_basis(s_vals, poles);
+    let at_zero = build_real_pole_basis(&[Complex64::default()], poles);
+    let cols = m + usize::from(dc.is_none());
+    let a = Mat::from_fn(2 * nf, cols, |r, col| {
+        if col == m {
+            return f64::from(r % 2 == 0);
         }
-        a.write(2 * fi, m, w);
-        a.write(2 * fi + 1, m, 0.0);
-    }
+        let v = phi[(r / 2) * m + col];
+        if r % 2 == 0 {
+            v.re - if dc.is_some() { at_zero[col].re } else { 0.0 }
+        } else {
+            v.im
+        }
+    });
     let qr = a.qr();
-
     let mut residues: Vec<CMat> = (0..m).map(|_| CMat::zeros(n)).collect();
     let mut d_matrix = CMat::zeros(n);
-
     for &(pi, pj) in pairs {
-        let mut rhs = Mat::<f64>::zeros(2 * total_f, 1);
-        for fi in 0..nf {
-            let f_val = net.s_matrices[fi].get(pi, pj);
-            rhs.write(2 * fi, 0, f_val.re);
-            rhs.write(2 * fi + 1, 0, f_val.im);
-        }
-        for (ei, (_, smat, w)) in extra.iter().enumerate() {
-            let f_val = smat.get(pi, pj) * (*w);
-            rhs.write(2 * (nf + ei), 0, f_val.re);
-            rhs.write(2 * (nf + ei) + 1, 0, f_val.im);
-        }
+        let target = dc.map_or(0.0, |s| s.get(pi, pj).re);
+        let rhs = Mat::from_fn(2 * nf, 1, |r, _| {
+            let f = net.s_matrices[r / 2].get(pi, pj);
+            if r % 2 == 0 { f.re - target } else { f.im }
+        });
         let x = qr.solve_lstsq(&rhs);
-        let d_val = Complex64::new(x.read(m, 0), 0.0);
-        d_matrix.set(pi, pj, d_val);
-        d_matrix.set(pj, pi, d_val);
+        if (0..cols).any(|k| !x.read(k, 0).is_finite()) {
+            return Err(NetworkError::Coded {
+                code: "EMS_NET_NONFINITE",
+                message: "rank deficient residue fit".into(),
+            });
+        }
+        if dc.is_none() {
+            let d_val = Complex64::new(x.read(m, 0), 0.0);
+            d_matrix.set(pi, pj, d_val);
+            d_matrix.set(pj, pi, d_val);
+        }
 
         let mut idx = 0usize;
         while idx < m {
@@ -1229,6 +1327,62 @@ fn build_real_pole_basis(s_vals: &[Complex64], poles: &[Complex64]) -> Vec<Compl
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn minimal_order_and_best_passive_fallback_preserve_dc() {
+        let freqs: Vec<_> = (1..=20).map(|k| f64::from(k) * 1e9).collect();
+        let data = freqs
+            .iter()
+            .map(|&f| {
+                let mut s = CMat::zeros(1);
+                s.set(0, 0, 1.0 / Complex64::new(1.0, f / 3e9));
+                s
+            })
+            .collect();
+        let net = NetworkData::new(1, 50.0, freqs, data);
+        let dc = CMat::identity(1);
+        let one = vector_fit_with_dc(&net, &VectorFitConfig::default(), &dc).unwrap();
+        assert_eq!(one.poles.len(), 1);
+        assert!(one.hamiltonian_passive && one.rms_error < 1e-12);
+        let best = vector_fit_with_dc(
+            &net,
+            &VectorFitConfig {
+                num_poles: 5,
+                target_rms: 0.0,
+                ..Default::default()
+            },
+            &dc,
+        )
+        .unwrap();
+        assert!(best.rms_error <= one.rms_error && best.hamiltonian_passive);
+        assert!((best.eval_s(0.0).get(0, 0).re - 1.0).abs() < 1e-14);
+        let mut active = dc;
+        active.set(0, 0, 1.01.into());
+        assert!(vector_fit_with_dc(&net, &VectorFitConfig::default(), &active).is_err());
+    }
+
+    #[test]
+    fn a_lossless_dc_endpoint_does_not_hide_an_active_band() {
+        // S(s) = (1+4s)/((1+s)(1+s/2)) has S(0)=1 and a finite band of gain.
+        let mut r1 = CMat::zeros(1);
+        let mut r2 = CMat::zeros(1);
+        r1.set(0, 0, (-6.0).into());
+        r2.set(0, 0, 14.0.into());
+        let model = RationalModel {
+            num_ports: 1,
+            z0_ohm: vec![50.0],
+            poles: vec![(-1.0).into(), (-2.0).into()],
+            residues: vec![r1, r2],
+            d_matrix: CMat::zeros(1),
+            rms_error: 0.0,
+            max_broadband_sv: 0.0,
+            hamiltonian_passive: false,
+            imag_eig_count: 0,
+            sparse_grid_warning: None,
+        };
+        let report = check_hamiltonian_passivity(&model).unwrap();
+        assert!(!report.passive && report.max_violation_sv > 1.5);
+    }
 
     #[test]
     fn vector_fit_reconstructs_rlc_resonator_below_minus_45db_and_is_passive() {
@@ -1308,7 +1462,7 @@ mod tests {
                 },
             )
             .expect("sparse vf fit");
-            assert!(model.max_broadband_sv <= 1.0 + 1.0e-6);
+            assert!(model.max_broadband_sv <= 1.0 + 1.0e-9);
             assert!(model.hamiltonian_passive);
             assert_eq!(model.imag_eig_count, 0);
             assert!(
@@ -1429,8 +1583,8 @@ mod tests {
             .map(|g| Complex64::new(0.0, (2.0 * PI * (g as f64) * 1.0e9) / w_scale))
             .collect();
         let pairs = vec![(0, 0), (0, 1), (1, 1)];
-        let rep_after =
-            enforce_hamiltonian_passivity(&mut model, &s_vals_n, &pairs, w_scale).expect("enforce");
+        let rep_after = enforce_hamiltonian_passivity(&mut model, &s_vals_n, &pairs, w_scale, None)
+            .expect("enforce");
         assert!(
             rep_after.passive && rep_after.imag_eig_count == 0,
             "Hamiltonian passivity enforcement failed: {rep_after:?}"

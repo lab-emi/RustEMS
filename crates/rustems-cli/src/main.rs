@@ -4,6 +4,7 @@
 //! Unified `rustems` CLI binary: `inspect`, `solve`, `adjoint`, `cascade`, `fit`,
 //! `kicad-edit`, `overlay`, and `bench`.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -17,15 +18,16 @@ use rustems_frontends::{
 };
 use rustems_geom::{MeshConfig, ResourceLimits, Scene, build_rwg_mesh, crop_scene_to_roi};
 use rustems_network::{
-    TouchstoneFormat, VectorFitConfig, cascade_2port_chain, read_touchstone_file,
-    vector_fit_network, verify_physical_invariants, write_touchstone_file,
+    OverlayFrame, STITCH_TOPOLOGY_SCHEMA, StitchTopology, TouchstoneFormat, VectorFitConfig,
+    cascade_2port_chain, infer_dc, read_touchstone_file, stitch_networks, vector_fit_network,
+    vector_fit_with_dc, verify_physical_invariants, write_touchstone_file,
 };
 use rustems_solver::{
-    AdjointParamSpec, CalibrateConfig, CalibrateParamSpec, CalibratedParamSummary,
-    ExecutionDeviceInfo, FdVerificationEntry, FrequencySweep, LinearSolverMode,
-    ParamGradientReport, SolveConfig, SolverTier, build_peec_model, build_rwg_current_overlay,
-    build_rwg_mpie_mesh, calibrate_scene, solve_peec, solve_scene, solve_with_adjoint,
-    verify_adjoint_vs_fd,
+    AdjointParamKind, AdjointParamSpec, CalibrateConfig, CalibrateParamSpec,
+    CalibratedParamSummary, ExecutionDeviceInfo, FdVerificationEntry, FrequencySweep,
+    LinearSolverMode, ParamGradientReport, SolveConfig, SolverTier, build_peec_model,
+    build_rwg_current_overlay, build_rwg_mpie_mesh, calibrate_scene, solve_peec, solve_scene,
+    solve_with_adjoint, verify_adjoint_vs_fd,
 };
 use rustems_stack::{Stackup, preset_stackup};
 use serde::Serialize;
@@ -205,6 +207,23 @@ enum Commands {
         v2: bool,
     },
 
+    /// Stitch arbitrary N-port Touchstone `.sNp` networks via wave-domain junction scattering
+    /// (`rustems.stitch.v1`).
+    Stitch {
+        /// Topology JSON file (`rustems.stitch.v1`).
+        #[arg(long)]
+        topology: PathBuf,
+        /// Output Touchstone `.sKp` path.
+        #[arg(long)]
+        out: PathBuf,
+        /// Optional override for common reference impedance in ohms.
+        #[arg(long)]
+        z0: Option<f64>,
+        /// Emit Touchstone v2.0 header.
+        #[arg(long)]
+        v2: bool,
+    },
+
     /// Fit a strictly passive broadband rational SPICE `.subckt` macromodel via Vector Fitting.
     Fit {
         /// Input Touchstone `.sNp` file.
@@ -215,12 +234,18 @@ enum Commands {
         /// Subcircuit name.
         #[arg(long, default_value = "ems_macro")]
         subckt: String,
-        /// Number of rational poles.
+        /// Maximum rational order, starting at one pole.
         #[arg(long, default_value_t = 8)]
         poles: usize,
         /// Vector Fitting pole-relocation iterations.
         #[arg(long, default_value_t = 8)]
         iterations: usize,
+        /// Touchstone file with a measured real DC S matrix as its first sample.
+        #[arg(long, conflicts_with = "dc_enforce")]
+        dc_s: Option<PathBuf>,
+        /// Force low-frequency DC extrapolation even for narrow-band input.
+        #[arg(long)]
+        dc_enforce: bool,
     },
 
     /// Apply format-preserving parametric geometry edits to a KiCad `.kicad_pcb` file.
@@ -303,12 +328,22 @@ enum Commands {
         /// Stackup preset name or path to custom stackup JSON.
         #[arg(long)]
         stackup: Option<String>,
+        /// Optional GDS top cell name.
+        #[arg(long)]
+        top_cell: Option<String>,
         /// Optional external port map JSON (`rustems.ports.v1`).
         #[arg(long)]
         ports: Option<PathBuf>,
         /// Excitation frequency in GHz for the current-density snapshot.
         #[arg(long, default_value_t = 10.0)]
         freq_ghz: f64,
+        /// Optional comma-separated list of frequencies in GHz to emit multi-frequency `frames`
+        /// inside the overlay JSON (primary `heatmap` uses the first frequency).
+        #[arg(long, value_delimiter = ',')]
+        freqs_ghz: Vec<f64>,
+        /// Also emit per-conductor-layer `frames` (e.g. `TopMetal2`, `TopMetal1`, `Metal1`).
+        #[arg(long)]
+        per_layer: bool,
         /// Output `rustlayout.overlay.v1` JSON path.
         #[arg(long)]
         out: PathBuf,
@@ -325,6 +360,9 @@ enum Commands {
         /// Stackup preset name or path to custom stackup JSON.
         #[arg(long)]
         stackup: Option<String>,
+        /// Optional GDS top cell name.
+        #[arg(long)]
+        top_cell: Option<String>,
         /// Optional external port map JSON (`rustems.ports.v1`).
         #[arg(long)]
         ports: Option<PathBuf>,
@@ -380,6 +418,9 @@ enum Commands {
         /// Stackup preset name or path to nominal custom stackup JSON.
         #[arg(long)]
         stackup: Option<String>,
+        /// Optional GDS top cell name.
+        #[arg(long)]
+        top_cell: Option<String>,
         /// Optional external port map JSON (`rustems.ports.v1`).
         #[arg(long)]
         ports: Option<PathBuf>,
@@ -473,6 +514,33 @@ struct FitPayload {
     out_spice: String,
 }
 
+impl FitPayload {
+    fn from_model(model: &rustems_network::RationalModel, path: &Path) -> Self {
+        Self {
+            num_ports: model.num_ports,
+            poles: model.poles.len(),
+            rms_error: model.rms_error,
+            rms_error_db: 20.0 * model.rms_error.max(1e-15).log10(),
+            max_broadband_sv: model.max_broadband_sv,
+            passive: model.hamiltonian_passive
+                && model.max_broadband_sv <= 1.0 + rustems_network::PASSIVITY_TOL,
+            hamiltonian_passive: model.hamiltonian_passive,
+            imag_eig_count: model.imag_eig_count,
+            sparse_grid_warning: model.sparse_grid_warning.clone(),
+            out_spice: path.display().to_string(),
+        }
+    }
+}
+
+fn print_transformer(metrics: &Option<rustems_network::TransformerMetrics>) {
+    if let Some(m) = metrics {
+        println!(
+            "transformer {}",
+            serde_json::to_string(m).expect("serializable metrics")
+        );
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct AdjointPayload {
     scene_name: String,
@@ -492,7 +560,21 @@ struct AdjointPayload {
 }
 
 #[derive(Debug, Serialize)]
+struct VerifyPayload {
+    #[serde(flatten)]
+    invariants: rustems_network::PhysicalInvariantReport,
+    #[serde(flatten)]
+    transformer: Option<rustems_network::TransformerMetrics>,
+}
+
+#[derive(Debug, Serialize)]
 struct SolvePayload {
+    #[serde(flatten)]
+    transformer: Option<rustems_network::TransformerMetrics>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vector_fit: Option<FitPayload>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dc_s: Option<Vec<f64>>,
     scene_name: String,
     tier: String,
     num_ports: usize,
@@ -519,7 +601,13 @@ struct OverlayPayload {
     freq_ghz: f64,
     tiles: usize,
     markers: usize,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    frames: usize,
     out_path: String,
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
 }
 
 #[derive(Debug, Serialize)]
@@ -741,6 +829,134 @@ fn main() -> ExitCode {
                 ),
             }
         }
+        Commands::Stitch {
+            topology,
+            out,
+            z0,
+            v2,
+        } => {
+            let raw = match fs::read_to_string(&topology) {
+                Ok(s) => s,
+                Err(e) => {
+                    return fail_with(
+                        cli.format,
+                        "stitch",
+                        device_choice,
+                        cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3),
+                        "EMS_STITCH_IO",
+                        &format!("{}: {e}", topology.display()),
+                        ExitCode::from(2),
+                    );
+                }
+            };
+            let topo: StitchTopology = match serde_json::from_str(&raw) {
+                Ok(t) => t,
+                Err(e) => {
+                    return fail_with(
+                        cli.format,
+                        "stitch",
+                        device_choice,
+                        cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3),
+                        "EMS_STITCH_PARSE",
+                        &format!("invalid stitch topology: {e}"),
+                        ExitCode::from(2),
+                    );
+                }
+            };
+            if topo.schema != STITCH_TOPOLOGY_SCHEMA {
+                return fail_with(
+                    cli.format,
+                    "stitch",
+                    device_choice,
+                    cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3),
+                    "EMS_STITCH_SCHEMA",
+                    &format!(
+                        "expected schema '{STITCH_TOPOLOGY_SCHEMA}', got '{}'",
+                        topo.schema
+                    ),
+                    ExitCode::from(2),
+                );
+            }
+            let base_dir = topology.parent().unwrap_or_else(|| Path::new("."));
+            let mut loaded = Vec::with_capacity(topo.blocks.len());
+            for blk in &topo.blocks {
+                let p = Path::new(&blk.file);
+                let resolved = if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    base_dir.join(p)
+                };
+                match read_touchstone_file(&resolved) {
+                    Ok(n) => loaded.push(n),
+                    Err(e) => {
+                        return fail_with(
+                            cli.format,
+                            "stitch",
+                            device_choice,
+                            cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3),
+                            "EMS_TOUCHSTONE_ERROR",
+                            &format!("block '{}' ({}): {e}", blk.name, resolved.display()),
+                            ExitCode::from(2),
+                        );
+                    }
+                }
+            }
+            let refs: Vec<&_> = loaded.iter().collect();
+            match stitch_networks(&topo, &refs, z0).and_then(|net| {
+                let inv = verify_physical_invariants(&net)?;
+                write_touchstone_file(&out, &net, TouchstoneFormat::Ri, v2)?;
+                Ok((net, inv))
+            }) {
+                Ok((stitched, inv)) => {
+                    let ok = inv.passed;
+                    let dev = ExecutionDeviceInfo::resolve(device_choice, stitched.num_ports, 768);
+                    let wall_ms = cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3);
+                    let payload = CascadePayload {
+                        blocks_cascaded: loaded.len(),
+                        num_ports: stitched.num_ports,
+                        num_frequencies: stitched.frequencies_hz.len(),
+                        out_path: out.display().to_string(),
+                        invariants: inv,
+                    };
+                    if cli.format == OutputFormat::Json {
+                        emit_json(&Envelope {
+                            schema: "rusteda.v1",
+                            ok,
+                            status: if ok { "ok" } else { "invariant_failed" },
+                            command: "stitch",
+                            device: dev,
+                            wall_ms,
+                            payload: Some(payload),
+                            diagnostic: None,
+                        });
+                    } else if !cli.quiet {
+                        println!(
+                            "stitched {} blocks -> {} ({} ports, {} freqs, passive={}, reciprocal={})",
+                            payload.blocks_cascaded,
+                            payload.out_path,
+                            payload.num_ports,
+                            payload.num_frequencies,
+                            payload.invariants.passive,
+                            payload.invariants.reciprocal
+                        );
+                    }
+                    if ok {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(1)
+                    }
+                }
+                Err(e) => fail_with(
+                    cli.format,
+                    "stitch",
+                    device_choice,
+                    cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3),
+                    "EMS_STITCH_ERROR",
+                    &e.to_string(),
+                    ExitCode::from(2),
+                ),
+            }
+        }
         Commands::Cascade { inputs, out, v2 } => {
             let mut nets = Vec::with_capacity(inputs.len());
             for p in &inputs {
@@ -820,6 +1036,8 @@ fn main() -> ExitCode {
             subckt,
             poles,
             iterations,
+            dc_s,
+            dc_enforce,
         } => {
             let cfg = VectorFitConfig {
                 num_poles: poles,
@@ -827,7 +1045,20 @@ fn main() -> ExitCode {
                 ..VectorFitConfig::default()
             };
             match read_touchstone_file(&input).and_then(|net| {
-                let model = vector_fit_network(&net, &cfg)?;
+                let model = if let Some(path) = dc_s {
+                    let measured = read_touchstone_file(&path)?;
+                    if measured.z0_ohm != net.z0_ohm || measured.s_matrices.is_empty() {
+                        return Err(rustems_network::NetworkError::Coded {
+                            code: "EMS_VF_DC",
+                            message: "DC reference impedances must match input".into(),
+                        });
+                    }
+                    vector_fit_with_dc(&net, &cfg, &measured.s_matrices[0])?
+                } else if dc_enforce {
+                    vector_fit_with_dc(&net, &cfg, &infer_dc(&net)?)?
+                } else {
+                    vector_fit_network(&net, &cfg)?
+                };
                 let sp = model.to_spice_subckt(&subckt)?;
                 fs::write(&out_spice, sp).map_err(|source| rustems_network::NetworkError::Io {
                     path: out_spice.display().to_string(),
@@ -840,18 +1071,7 @@ fn main() -> ExitCode {
                         && model.hamiltonian_passive;
                     let dev = ExecutionDeviceInfo::resolve(device_choice, poles, 768);
                     let wall_ms = cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3);
-                    let payload = FitPayload {
-                        num_ports: model.num_ports,
-                        poles: model.poles.len(),
-                        rms_error: model.rms_error,
-                        rms_error_db: 20.0 * model.rms_error.max(1.0e-15).log10(),
-                        max_broadband_sv: model.max_broadband_sv,
-                        passive,
-                        hamiltonian_passive: model.hamiltonian_passive,
-                        imag_eig_count: model.imag_eig_count,
-                        sparse_grid_warning: model.sparse_grid_warning.clone(),
-                        out_spice: out_spice.display().to_string(),
-                    };
+                    let payload = FitPayload::from_model(&model, &out_spice);
                     if cli.format == OutputFormat::Json {
                         emit_json(&Envelope {
                             schema: "rusteda.v1",
@@ -983,6 +1203,17 @@ fn main() -> ExitCode {
                     );
                 }
             };
+            if scene.ports.is_empty() {
+                return fail_with(
+                    cli.format,
+                    "solve",
+                    device_choice,
+                    cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3),
+                    "EMS_NO_PORTS",
+                    "scene contains no resolved EM ports; supply an explicit `--ports <file.json>` (rustems.ports.v1)",
+                    ExitCode::from(2),
+                );
+            }
             if let Some(halo_um) = roi_halo_um {
                 let halo_nm = (halo_um * 1000.0).round() as i64;
                 scene = crop_scene_to_roi(&scene, &[], halo_nm);
@@ -1096,9 +1327,31 @@ fn main() -> ExitCode {
             } else {
                 None
             };
+            let mut dc_s = None;
+            let mut vector_fit = None;
             let out_spice_str = if let Some(sp_path) = &out_spice {
                 let vf_cfg = VectorFitConfig::default();
-                let vf = match vector_fit_network(&solve_out.network, &vf_cfg) {
+                let dc = match rustems_solver::dc::solve_dc_scattering(
+                    &scene,
+                    &solve_cfg,
+                    solve_out.resolved_tier,
+                    device_choice,
+                ) {
+                    Ok(dc) => dc,
+                    Err(e) => {
+                        return fail_with(
+                            cli.format,
+                            "solve",
+                            device_choice,
+                            cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3),
+                            e.code(),
+                            &e.to_string(),
+                            ExitCode::from(2),
+                        );
+                    }
+                };
+                dc_s = Some(dc.data.iter().map(|x| x.re).collect());
+                let vf = match vector_fit_with_dc(&solve_out.network, &vf_cfg, &dc) {
                     Ok(v) => v,
                     Err(e) => {
                         return fail_with(
@@ -1137,6 +1390,7 @@ fn main() -> ExitCode {
                         ExitCode::from(2),
                     );
                 }
+                vector_fit = Some(FitPayload::from_model(&vf, sp_path));
                 Some(sp_path.display().to_string())
             } else {
                 None
@@ -1162,6 +1416,9 @@ fn main() -> ExitCode {
                 SolverTier::FullWave | SolverTier::Auto => "full_wave",
             };
             let payload = SolvePayload {
+                transformer: solve_out.network.transformer_metrics(),
+                vector_fit,
+                dc_s,
                 scene_name: scene.name.clone(),
                 tier: tier_str.into(),
                 num_ports: solve_out.network.num_ports,
@@ -1208,6 +1465,7 @@ fn main() -> ExitCode {
                     payload.q_peak,
                     payload.srf_ghz,
                 );
+                print_transformer(&payload.transformer);
             }
             if ok {
                 ExitCode::SUCCESS
@@ -1218,53 +1476,63 @@ fn main() -> ExitCode {
         Commands::Overlay {
             input,
             stackup,
+            top_cell,
             ports,
             freq_ghz,
+            freqs_ghz,
+            per_layer,
             out,
         } => {
+            let multi_freqs: Vec<f64> = if freqs_ghz.is_empty() {
+                vec![freq_ghz]
+            } else {
+                freqs_ghz
+            };
+            if multi_freqs.iter().any(|f| !f.is_finite() || *f <= 0.0) {
+                return fail_with(
+                    cli.format,
+                    "overlay",
+                    device_choice,
+                    cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3),
+                    "EMS_OVERLAY_FREQ",
+                    "overlay frequencies must be finite and positive (GHz)",
+                    ExitCode::from(2),
+                );
+            }
             let limits = ResourceLimits::default();
-            let scene =
-                match load_scene_input(&input, stackup.as_deref(), None, ports.as_deref(), &limits)
-                {
-                    Ok(s) => s,
-                    Err((code, msg)) => {
-                        return fail_with(
-                            cli.format,
-                            "overlay",
-                            device_choice,
-                            cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3),
-                            &code,
-                            &msg,
-                            ExitCode::from(2),
-                        );
-                    }
-                };
-            let solve_cfg = SolveConfig {
+            let scene = match load_scene_input(
+                &input,
+                stackup.as_deref(),
+                top_cell.as_deref(),
+                ports.as_deref(),
+                &limits,
+            ) {
+                Ok(s) => s,
+                Err((code, msg)) => {
+                    return fail_with(
+                        cli.format,
+                        "overlay",
+                        device_choice,
+                        cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3),
+                        &code,
+                        &msg,
+                        ExitCode::from(2),
+                    );
+                }
+            };
+            let primary_freq = multi_freqs[0];
+            let base_cfg = SolveConfig {
                 tier: SolverTier::Peec,
                 sweep: FrequencySweep {
-                    f_start_hz: freq_ghz * 1.0e9,
-                    f_stop_hz: freq_ghz * 1.0e9,
+                    f_start_hz: primary_freq * 1.0e9,
+                    f_stop_hz: primary_freq * 1.0e9,
                     num_points: 1,
                     adaptive_afs: false,
                     explicit_freqs_hz: None,
                 },
                 ..SolveConfig::default()
             };
-            let solve_out = match solve_peec(&scene, &solve_cfg, device_choice) {
-                Ok(o) => o,
-                Err(e) => {
-                    return fail_with(
-                        cli.format,
-                        "overlay",
-                        device_choice,
-                        cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3),
-                        e.code(),
-                        &e.to_string(),
-                        ExitCode::from(2),
-                    );
-                }
-            };
-            let model = match build_peec_model(&scene, &solve_cfg) {
+            let model = match build_peec_model(&scene, &base_cfg) {
                 Ok(m) => m,
                 Err(e) => {
                     return fail_with(
@@ -1278,10 +1546,86 @@ fn main() -> ExitCode {
                     );
                 }
             };
-            let ov = model.build_current_overlay(
-                format!("{} current density @ {freq_ghz:.2} GHz", scene.name),
-                &solve_out.sample_branch_currents,
-            );
+            let mut primary_ov = None;
+            let mut last_dev = None;
+            let mut frames = Vec::new();
+            let active_layers: Vec<usize> = if per_layer {
+                model
+                    .branches
+                    .iter()
+                    .filter_map(|b| b.layer_idx)
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            for &fg in &multi_freqs {
+                let solve_cfg = SolveConfig {
+                    tier: SolverTier::Peec,
+                    sweep: FrequencySweep {
+                        f_start_hz: fg * 1.0e9,
+                        f_stop_hz: fg * 1.0e9,
+                        num_points: 1,
+                        adaptive_afs: false,
+                        explicit_freqs_hz: None,
+                    },
+                    ..SolveConfig::default()
+                };
+                let solve_out = match solve_peec(&scene, &solve_cfg, device_choice) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        return fail_with(
+                            cli.format,
+                            "overlay",
+                            device_choice,
+                            cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3),
+                            e.code(),
+                            &e.to_string(),
+                            ExitCode::from(2),
+                        );
+                    }
+                };
+                let snap = model.build_current_overlay(
+                    format!("{} current density @ {fg:.2} GHz", scene.name),
+                    &solve_out.sample_branch_currents,
+                );
+                if multi_freqs.len() > 1 || per_layer {
+                    frames.push(OverlayFrame {
+                        freq_ghz: fg,
+                        layer: None,
+                        heatmap: snap.heatmap.clone(),
+                        markers: snap.markers.clone(),
+                    });
+                }
+                for &li in &active_layers {
+                    let layer_name = scene
+                        .stackup
+                        .conductors
+                        .get(li)
+                        .map_or_else(|| format!("layer_{li}"), |c| c.name.clone());
+                    let lsnap = model.build_current_overlay_for_layer(
+                        format!("{} {layer_name} current density @ {fg:.2} GHz", scene.name),
+                        &solve_out.sample_branch_currents,
+                        Some(li),
+                    );
+                    if lsnap.heatmap.is_some() {
+                        frames.push(OverlayFrame {
+                            freq_ghz: fg,
+                            layer: Some(layer_name),
+                            heatmap: lsnap.heatmap,
+                            markers: lsnap.markers,
+                        });
+                    }
+                }
+                if primary_ov.is_none() {
+                    primary_ov = Some(snap);
+                    last_dev = Some(solve_out.device_info);
+                }
+            }
+            let mut ov = primary_ov.expect("at least one frequency");
+            let n_frames = frames.len();
+            ov.frames = frames;
             let n_tiles = ov.heatmap.as_ref().map_or(0, |h| h.tiles.len());
             let n_markers = ov.markers.len();
             if let Err(e) = ov.write_json(&out) {
@@ -1298,9 +1642,10 @@ fn main() -> ExitCode {
             let wall_ms = cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3);
             let payload = OverlayPayload {
                 scene_name: scene.name,
-                freq_ghz,
+                freq_ghz: primary_freq,
                 tiles: n_tiles,
                 markers: n_markers,
+                frames: n_frames,
                 out_path: out.display().to_string(),
             };
             if cli.format == OutputFormat::Json {
@@ -1309,14 +1654,14 @@ fn main() -> ExitCode {
                     ok: true,
                     status: "ok",
                     command: "overlay",
-                    device: solve_out.device_info,
+                    device: last_dev.expect("device info"),
                     wall_ms,
                     payload: Some(payload),
                     diagnostic: None,
                 });
             } else if !cli.quiet {
                 println!(
-                    "overlay {} @ {freq_ghz:.2} GHz: {} tiles, {} markers -> {}",
+                    "overlay {} @ {primary_freq:.2} GHz: {} tiles, {} markers -> {}",
                     payload.scene_name, payload.tiles, payload.markers, payload.out_path
                 );
             }
@@ -1326,6 +1671,7 @@ fn main() -> ExitCode {
             input,
             params,
             stackup,
+            top_cell,
             ports,
             roi_halo_um,
             tier,
@@ -1339,22 +1685,37 @@ fn main() -> ExitCode {
             fd_tol,
         } => {
             let limits = ResourceLimits::default();
-            let mut scene =
-                match load_scene_input(&input, stackup.as_deref(), None, ports.as_deref(), &limits)
-                {
-                    Ok(s) => s,
-                    Err((code, msg)) => {
-                        return fail_with(
-                            cli.format,
-                            "adjoint",
-                            device_choice,
-                            cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3),
-                            &code,
-                            &msg,
-                            ExitCode::from(2),
-                        );
-                    }
-                };
+            let mut scene = match load_scene_input(
+                &input,
+                stackup.as_deref(),
+                top_cell.as_deref(),
+                ports.as_deref(),
+                &limits,
+            ) {
+                Ok(s) => s,
+                Err((code, msg)) => {
+                    return fail_with(
+                        cli.format,
+                        "adjoint",
+                        device_choice,
+                        cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3),
+                        &code,
+                        &msg,
+                        ExitCode::from(2),
+                    );
+                }
+            };
+            if scene.ports.is_empty() {
+                return fail_with(
+                    cli.format,
+                    "adjoint",
+                    device_choice,
+                    cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3),
+                    "EMS_NO_PORTS",
+                    "scene contains no resolved EM ports; supply an explicit `--ports <file.json>` (rustems.ports.v1)",
+                    ExitCode::from(2),
+                );
+            }
             if let Some(halo_um) = roi_halo_um {
                 let halo_nm = (halo_um * 1_000.0).round() as i64;
                 scene = crop_scene_to_roi(&scene, &[], halo_nm);
@@ -1403,7 +1764,22 @@ fn main() -> ExitCode {
                 cfg.mesh.max_edge_m = edge_um * 1.0e-6;
             }
 
-            let adj_out = match solve_with_adjoint(&scene, &cfg, &spec.parameters, device_choice) {
+            // Resolve inputs relative to the specification, retaining the caller's original
+            // paths in both JSON outputs.
+            let mut resolved = spec.parameters.clone();
+            let base = params.parent().unwrap_or_else(|| Path::new("."));
+            for param in &mut resolved {
+                if let AdjointParamKind::ScenePair {
+                    plus_scene,
+                    minus_scene,
+                    ..
+                } = &mut param.kind
+                {
+                    *plus_scene = base.join(&*plus_scene);
+                    *minus_scene = base.join(&*minus_scene);
+                }
+            }
+            let mut adj_out = match solve_with_adjoint(&scene, &cfg, &resolved, device_choice) {
                 Ok(o) => o,
                 Err(e) => {
                     return fail_with(
@@ -1411,7 +1787,7 @@ fn main() -> ExitCode {
                         "adjoint",
                         device_choice,
                         cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3),
-                        "EMS_ADJOINT_ERROR",
+                        e.code(),
                         &e.to_string(),
                         ExitCode::from(2),
                     );
@@ -1419,7 +1795,7 @@ fn main() -> ExitCode {
             };
 
             let fd_verification = if verify_fd {
-                match verify_adjoint_vs_fd(&scene, &cfg, &spec.parameters, &adj_out, fd_tol) {
+                match verify_adjoint_vs_fd(&scene, &cfg, &resolved, &adj_out, fd_tol) {
                     Ok(v) => Some(v),
                     Err(e) => {
                         return fail_with(
@@ -1427,7 +1803,7 @@ fn main() -> ExitCode {
                             "adjoint",
                             device_choice,
                             cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3),
-                            "EMS_FD_VERIFY_ERROR",
+                            e.code(),
                             &e.to_string(),
                             ExitCode::from(2),
                         );
@@ -1437,6 +1813,9 @@ fn main() -> ExitCode {
                 None
             };
 
+            for (g, param) in adj_out.gradients.iter_mut().zip(spec.parameters) {
+                g.kind = param.kind;
+            }
             let all_fd_ok = fd_verification
                 .as_ref()
                 .is_none_or(|v| v.iter().all(|e| e.passed));
@@ -1445,8 +1824,10 @@ fn main() -> ExitCode {
                 SolverTier::FullWave | SolverTier::Auto => "full_wave",
             };
             if let Some(ts_path) = &out_touchstone
-                && let Err(e) =
-                    write_touchstone_file(ts_path, &adj_out.network, TouchstoneFormat::Ri, false)
+                && let Err(e) = fs::write(
+                    ts_path,
+                    rustems_network::touchstone::format_touchstone_precise_ri(&adj_out.network),
+                )
             {
                 return fail_with(
                     cli.format,
@@ -1525,8 +1906,10 @@ fn main() -> ExitCode {
             }
         }
         Commands::Verify { input } => {
-            match read_touchstone_file(&input).and_then(|net| verify_physical_invariants(&net)) {
-                Ok(inv) => {
+            match read_touchstone_file(&input)
+                .and_then(|net| Ok((verify_physical_invariants(&net)?, net.transformer_metrics())))
+            {
+                Ok((inv, transformer)) => {
                     let ok = inv.passed;
                     let dev = ExecutionDeviceInfo::resolve(device_choice, 1, 768);
                     let wall_ms = cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3);
@@ -1538,7 +1921,10 @@ fn main() -> ExitCode {
                             command: "verify",
                             device: dev,
                             wall_ms,
-                            payload: Some(inv),
+                            payload: Some(VerifyPayload {
+                                invariants: inv,
+                                transformer,
+                            }),
                             diagnostic: None,
                         });
                     } else if !cli.quiet {
@@ -1552,6 +1938,7 @@ fn main() -> ExitCode {
                             inv.max_singular_value,
                             inv.causal
                         );
+                        print_transformer(&transformer);
                     }
                     if ok {
                         ExitCode::SUCCESS
@@ -1575,6 +1962,7 @@ fn main() -> ExitCode {
             target,
             params,
             stackup,
+            top_cell,
             ports,
             roi_halo_um,
             tier,
@@ -1587,22 +1975,37 @@ fn main() -> ExitCode {
             out_scene,
         } => {
             let limits = ResourceLimits::default();
-            let mut scene =
-                match load_scene_input(&input, stackup.as_deref(), None, ports.as_deref(), &limits)
-                {
-                    Ok(s) => s,
-                    Err((code, msg)) => {
-                        return fail_with(
-                            cli.format,
-                            "calibrate",
-                            device_choice,
-                            cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3),
-                            &code,
-                            &msg,
-                            ExitCode::from(2),
-                        );
-                    }
-                };
+            let mut scene = match load_scene_input(
+                &input,
+                stackup.as_deref(),
+                top_cell.as_deref(),
+                ports.as_deref(),
+                &limits,
+            ) {
+                Ok(s) => s,
+                Err((code, msg)) => {
+                    return fail_with(
+                        cli.format,
+                        "calibrate",
+                        device_choice,
+                        cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3),
+                        &code,
+                        &msg,
+                        ExitCode::from(2),
+                    );
+                }
+            };
+            if scene.ports.is_empty() {
+                return fail_with(
+                    cli.format,
+                    "calibrate",
+                    device_choice,
+                    cli.timing.then(|| t0.elapsed().as_secs_f64() * 1e3),
+                    "EMS_NO_PORTS",
+                    "scene contains no resolved EM ports; supply an explicit `--ports <file.json>` (rustems.ports.v1)",
+                    ExitCode::from(2),
+                );
+            }
             if let Some(halo_um) = roi_halo_um {
                 let halo_nm = (halo_um * 1_000.0).round() as i64;
                 scene = crop_scene_to_roi(&scene, &[], halo_nm);
@@ -1824,3 +2227,6 @@ fn fail_with(
     }
     exit_code
 }
+
+#[cfg(test)]
+mod rf_tests;

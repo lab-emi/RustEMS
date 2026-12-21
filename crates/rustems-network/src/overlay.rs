@@ -41,6 +41,18 @@ pub struct OverlayMarker {
     pub value: Option<f64>,
 }
 
+/// One frequency/layer snapshot inside a multi-frequency [`EmLayoutOverlay`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OverlayFrame {
+    pub freq_ghz: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub heatmap: Option<OverlayHeatmap>,
+    #[serde(default)]
+    pub markers: Vec<OverlayMarker>,
+}
+
 /// Complete `rustlayout.overlay.v1` document emitted by `RustEMS`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EmLayoutOverlay {
@@ -51,6 +63,8 @@ pub struct EmLayoutOverlay {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub heatmap: Option<OverlayHeatmap>,
     pub markers: Vec<OverlayMarker>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frames: Vec<OverlayFrame>,
 }
 
 impl EmLayoutOverlay {
@@ -87,6 +101,7 @@ impl EmLayoutOverlay {
             dbu_per_micron: 1000.0,
             heatmap,
             markers,
+            frames: Vec::new(),
         }
     }
 

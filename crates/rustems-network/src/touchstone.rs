@@ -191,6 +191,21 @@ pub fn parse_touchstone_str(text: &str, inferred_ports: Option<usize>) -> Result
 /// Formats a [`NetworkData`] as deterministic Touchstone v1.1 (or v2.0 when `v2 == true`).
 #[must_use]
 pub fn format_touchstone(net: &NetworkData, fmt: TouchstoneFormat, v2: bool) -> String {
+    format_with_precision(net, fmt, v2, 12)
+}
+
+/// Preserve all binary64 RI digits when differencing nearby forward samples.
+#[must_use]
+pub fn format_touchstone_precise_ri(net: &NetworkData) -> String {
+    format_with_precision(net, TouchstoneFormat::Ri, false, 16)
+}
+
+fn format_with_precision(
+    net: &NetworkData,
+    fmt: TouchstoneFormat,
+    v2: bool,
+    digits: usize,
+) -> String {
     let mut out = String::new();
     let fmt_str = match fmt {
         TouchstoneFormat::Ri => "RI",
@@ -223,7 +238,7 @@ pub fn format_touchstone(net: &NetworkData, fmt: TouchstoneFormat, v2: bool) -> 
             // Standard 2-port ordering: S11 S21 S12 S22
             for &(r, c) in &[(0, 0), (1, 0), (0, 1), (1, 1)] {
                 let (a, b) = encode_pair(s.get(r, c), fmt);
-                let _ = write!(out, " {a:.12e} {b:.12e}");
+                let _ = write!(out, " {a:.digits$e} {b:.digits$e}");
             }
             let _ = writeln!(out);
         } else {
@@ -233,7 +248,7 @@ pub fn format_touchstone(net: &NetworkData, fmt: TouchstoneFormat, v2: bool) -> 
                 }
                 for c in 0..n {
                     let (a, b) = encode_pair(s.get(r, c), fmt);
-                    let _ = write!(out, " {a:.12e} {b:.12e}");
+                    let _ = write!(out, " {a:.digits$e} {b:.digits$e}");
                 }
                 let _ = writeln!(out);
             }

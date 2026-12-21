@@ -443,11 +443,16 @@ pub enum PortKind {
     /// Edge-fed microstrip / CPW / trace port against nearest ground reference.
     Edge,
     /// Internal delta-gap port between positive and negative terminals (e.g. series SMD pad or inductor).
+    #[serde(alias = "lumped_gap")]
     DeltaGap,
     /// Coaxial / vertical port between signal pad and reference ground plane.
     CoaxialRef,
     /// Chip-on-Board bondwire launch port.
     CobBondwire,
+    /// Balanced differential port paired with a partner terminal via `pair_port`.
+    Differential,
+    /// Co-calibrated internal port embedded inside a coupled multi-block passive EM layout.
+    CoCalibratedInternal,
 }
 
 /// One physical terminal of an EM port.

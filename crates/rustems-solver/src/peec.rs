@@ -27,7 +27,7 @@ use faer::prelude::SpSolver;
 use num_complex::Complex64;
 use rayon::prelude::*;
 use rusteda_compute::device::DeviceChoice;
-use rustems_geom::{ConductorShape, Point2Nm, Scene};
+use rustems_geom::{ConductorShape, Point2Nm, Polygon2Nm, Scene};
 use rustems_network::{CMat, EmLayoutOverlay, NetworkData, OverlayMarker, OverlayTile, z_to_s};
 use rustems_stack::{
     BoundaryKind, ConductorRole, MU0, NM_TO_M, RoughnessModel, SheetExcitation, Stackup, TWO_PI,
@@ -35,7 +35,7 @@ use rustems_stack::{
 };
 
 use crate::config::{ExecutionDeviceInfo, SolveConfig};
-use crate::dense_linalg::solve_complex_dense;
+use crate::dense_linalg::{FactoredComplexCpu, solve_complex_dense};
 use crate::error::{Result, SolverError};
 use crate::layered_green::{RadialGreenTable, StratifiedMedium};
 
@@ -89,7 +89,7 @@ pub enum PanelFace {
 }
 
 /// A 3D rectangular electrostatic surface charge sub-panel attached to an equipotential [`PeecNode`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SurfacePanel {
     /// Owning electrical node index (`0..nodes.len()`).
     pub node_idx: usize,
@@ -118,7 +118,7 @@ pub struct PanelLiftState {
 }
 
 /// A capacitive charge cell (node) in the PEEC discretization.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PeecNode {
     /// Topological node position in meters (branch/port attachment point).
     pub pos: [f64; 3],
@@ -163,7 +163,7 @@ pub enum BranchKind {
 }
 
 /// An inductive + resistive current filament connecting `n_start` to `n_end` (or PEC ground if `None`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PeecBranch {
     pub n_start: usize,
     /// `None` means the branch terminates directly on the stackup PEC bottom ground plane (`V = 0`).
@@ -262,11 +262,28 @@ impl PeecModel {
         title: impl Into<String>,
         branch_currents: &[Complex64],
     ) -> EmLayoutOverlay {
+        self.build_current_overlay_for_layer(title, branch_currents, None)
+    }
+
+    /// Exports a `rustlayout.overlay.v1` current-density heatmap optionally restricted to a
+    /// single stackup conductor `layer_idx`.
+    #[must_use]
+    pub fn build_current_overlay_for_layer(
+        &self,
+        title: impl Into<String>,
+        branch_currents: &[Complex64],
+        layer_filter: Option<usize>,
+    ) -> EmLayoutOverlay {
         let mut tiles = Vec::with_capacity(self.branches.len());
         let mut peak_val = 0.0_f64;
         let mut peak_bbox = [0_i64; 4];
 
         for (b, &i_c) in self.branches.iter().zip(branch_currents.iter()) {
+            if let Some(want) = layer_filter
+                && b.layer_idx != Some(want)
+            {
+                continue;
+            }
             let j_mag = i_c.norm() / b.width.max(1.0e-9);
             let hw = 0.5 * b.width.max(1.0e-7);
             let x0 = b.p_start[0].min(b.p_end[0]) - hw;
@@ -304,7 +321,214 @@ impl PeecModel {
 }
 
 /// Builds a conformal stratified PEEC model from a validated [`Scene`].
+/// Attempts to decompose a hole-free, constant-width 0/45/90-degree (or arbitrary-angle) mitered
+/// ribbon polygon (such as a merged multi-turn spiral inductor, transformer winding, or meandered
+/// trace) into strictly orthogonal oriented 4-vertex rectangles along its centerline.
+///
+/// Returns `None` for any 4-vertex shape, polygon with holes, broad plate (`total_len < 1.5 * w`),
+/// or polygon whose exact `i128` signed area does not equal the sum of its trapezoid segments, so
+/// existing 4-vertex scenes and broad ground planes with antipads remain bit-exact unchanged.
+fn try_decompose_ribbon_rects(poly: &Polygon2Nm) -> Option<Vec<[Point2Nm; 4]>> {
+    if !poly.holes.is_empty() || poly.outer.len() < 6 || !poly.outer.len().is_multiple_of(2) {
+        return None;
+    }
+    let n = poly.outer.len();
+    let m = n / 2;
+    let raw_area2 = Polygon2Nm::ring_signed_area2(&poly.outer);
+    if raw_area2 == 0 {
+        return None;
+    }
+    let mut pts = poly.outer.clone();
+    let tot_a2 = if raw_area2 < 0 {
+        pts.reverse();
+        -raw_area2
+    } else {
+        raw_area2
+    };
+
+    let cross_i128 = |a: Point2Nm, b: Point2Nm, c: Point2Nm| -> i128 {
+        i128::from(b.x - a.x) * i128::from(c.y - a.y)
+            - i128::from(b.y - a.y) * i128::from(c.x - a.x)
+    };
+
+    type RibbonSeg = (
+        Point2Nm,
+        Point2Nm,
+        Point2Nm,
+        Point2Nm,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+    );
+    let mut best: Option<((i128, i128, usize), Vec<RibbonSeg>)> = None;
+
+    for c in 0..n {
+        let mut ok = true;
+        let mut sum_a2: i128 = 0;
+        let mut w_min = f64::INFINITY;
+        let mut w_max = 0.0_f64;
+        let mut total_len = 0.0_f64;
+        let mut segs = Vec::with_capacity(m - 1);
+
+        for k in 0..(m - 1) {
+            let l0 = pts[(c + 1 + k) % n];
+            let l1 = pts[(c + 2 + k) % n];
+            let r0 = pts[(c + n - k) % n];
+            let r1 = pts[(c + n - k - 1) % n];
+
+            let dlx = (l1.x - l0.x) as f64;
+            let dly = (l1.y - l0.y) as f64;
+            let drx = (r1.x - r0.x) as f64;
+            let dry = (r1.y - r0.y) as f64;
+            let ll = dlx.hypot(dly);
+            let rl = drx.hypot(dry);
+            if ll < 1.0 || rl < 1.0 {
+                ok = false;
+                break;
+            }
+            let dot = dlx * drx + dly * dry;
+            let cross = dlx * dry - dly * drx;
+            if dot <= 0.0 || cross.abs() > 3.0e-3 * ll * rl {
+                ok = false;
+                break;
+            }
+            let ux = dlx / ll;
+            let uy = dly / ll;
+            let nx = -uy;
+            let ny = ux;
+            let w = ((r0.x - l0.x) as f64) * nx + ((r0.y - l0.y) as f64) * ny;
+            if !w.is_finite() || w <= 1.0 {
+                ok = false;
+                break;
+            }
+            let q = [l0, l1, r1, r0];
+            let qa2 = Polygon2Nm::ring_signed_area2(&q);
+            if qa2 <= 0
+                || cross_i128(q[0], q[1], q[2]) <= 0
+                || cross_i128(q[1], q[2], q[3]) <= 0
+                || cross_i128(q[2], q[3], q[0]) <= 0
+                || cross_i128(q[3], q[0], q[1]) <= 0
+            {
+                ok = false;
+                break;
+            }
+            w_min = w_min.min(w);
+            w_max = w_max.max(w);
+            sum_a2 += qa2;
+            total_len += 0.5 * (ll + rl);
+            segs.push((l0, l1, r0, r1, ux, uy, nx, ny, w));
+        }
+
+        if !ok || sum_a2 != tot_a2 || w_max > 1.5 * w_min || total_len < 1.5 * w_max {
+            continue;
+        }
+        let c1 = (c + 1) % n;
+        let key = (
+            i128::from(pts[c].x) + i128::from(pts[c1].x),
+            i128::from(pts[c].y) + i128::from(pts[c1].y),
+            c,
+        );
+        if best.as_ref().is_none_or(|(bk, _)| key < *bk) {
+            best = Some((key, segs));
+        }
+    }
+
+    let (_, segs) = best?;
+    let last = segs.len() - 1;
+    let mut rects = Vec::with_capacity(segs.len());
+    for (k, (l0, l1, r0, r1, ux, uy, nx, ny, w)) in segs.into_iter().enumerate() {
+        let m0x = 0.5 * (l0.x as f64 + r0.x as f64);
+        let m0y = 0.5 * (l0.y as f64 + r0.y as f64);
+        let m1x = 0.5 * (l1.x as f64 + r1.x as f64);
+        let m1y = 0.5 * (l1.y as f64 + r1.y as f64);
+        let e0 = if k == 0 {
+            0.0
+        } else {
+            (0.5 * (((r0.x - l0.x) as f64) * ux + ((r0.y - l0.y) as f64) * uy).abs()).min(0.5 * w)
+        };
+        let e1 = if k == last {
+            0.0
+        } else {
+            (0.5 * (((r1.x - l1.x) as f64) * ux + ((r1.y - l1.y) as f64) * uy).abs()).min(0.5 * w)
+        };
+        let p0x = m0x - e0 * ux;
+        let p0y = m0y - e0 * uy;
+        let p1x = m1x + e1 * ux;
+        let p1y = m1y + e1 * uy;
+        let hw = 0.5 * w;
+        rects.push([
+            Point2Nm::new(
+                (p0x - hw * nx).round() as i64,
+                (p0y - hw * ny).round() as i64,
+            ),
+            Point2Nm::new(
+                (p1x - hw * nx).round() as i64,
+                (p1y - hw * ny).round() as i64,
+            ),
+            Point2Nm::new(
+                (p1x + hw * nx).round() as i64,
+                (p1y + hw * ny).round() as i64,
+            ),
+            Point2Nm::new(
+                (p0x + hw * nx).round() as i64,
+                (p0y + hw * ny).round() as i64,
+            ),
+        ]);
+    }
+    Some(rects)
+}
+
+/// Expands decomposable ribbon conductors into per-segment oriented rectangles so PEEC routes them
+/// through `discretize_oriented_quad` (thick-metal volumetric filaments + miter stitching) instead
+/// of the coarse 12x12 general-plane grid. Returns `(None, None)` when nothing needs expansion.
+fn expand_ribbon_conductors(scene: &Scene) -> (Option<Scene>, Option<Vec<usize>>) {
+    let any_candidate = scene.conductors.iter().any(|c| {
+        c.polygon.holes.is_empty()
+            && c.polygon.outer.len() >= 6
+            && c.polygon.outer.len().is_multiple_of(2)
+    });
+    if !any_candidate {
+        return (None, None);
+    }
+    let mut expanded_any = false;
+    let mut new_conductors = Vec::with_capacity(scene.conductors.len());
+    let mut orig_map = Vec::with_capacity(scene.conductors.len());
+    let mut next_id = 1u32;
+    for (orig_idx, shape) in scene.conductors.iter().enumerate() {
+        if let Some(rects) = try_decompose_ribbon_rects(&shape.polygon) {
+            expanded_any = true;
+            for rect in rects {
+                let mut seg = shape.clone();
+                seg.id = next_id;
+                seg.polygon = Polygon2Nm {
+                    outer: rect.to_vec(),
+                    holes: Vec::new(),
+                };
+                new_conductors.push(seg);
+                orig_map.push(orig_idx);
+                next_id = next_id.saturating_add(1);
+            }
+        } else {
+            let mut copy = shape.clone();
+            copy.id = next_id;
+            new_conductors.push(copy);
+            orig_map.push(orig_idx);
+            next_id = next_id.saturating_add(1);
+        }
+    }
+    if !expanded_any {
+        return (None, None);
+    }
+    let mut out = scene.clone();
+    out.conductors = new_conductors;
+    (Some(out), Some(orig_map))
+}
+
 pub fn build_peec_model(scene: &Scene, cfg: &SolveConfig) -> Result<PeecModel> {
+    let (expanded_scene, orig_shape_map) = expand_ribbon_conductors(scene);
+    let scene = expanded_scene.as_ref().unwrap_or(scene);
     let layer_z_em = compute_layer_z_em(&scene.stackup);
     let bottom_is_pec = scene.stackup.bottom_boundary == BoundaryKind::PerfectElectricConductor;
     let z_bot_m = scene
@@ -859,6 +1083,15 @@ pub fn build_peec_model(scene: &Scene, cfg: &SolveConfig) -> Result<PeecModel> {
         None
     };
 
+    if let Some(map) = &orig_shape_map {
+        for n in &mut nodes {
+            n.shape_idx = n.shape_idx.map(|i| map[i]);
+        }
+        for b in &mut branches {
+            b.shape_idx = b.shape_idx.map(|i| map[i]);
+        }
+    }
+
     Ok(PeecModel {
         nodes,
         branches,
@@ -927,11 +1160,9 @@ pub fn solve_peec(
     }
     let z_levels_branch: Vec<i64> = branch_z_set.into_iter().collect();
 
-    // For quasi-static 3D thick-metal IC sweeps (`span < 0.08 * lambda_min` with >4 frequencies),
-    // condensed nodal potential `P_eff(omega)` varies smoothly solely from substrate/dielectric
-    // dispersion. Evaluating exact 3D panel Schur condensation on 4 Chebyshev-spaced log-frequency
-    // anchors and interpolating `P_eff(omega)` in `log(f)` preserves `< 1e-5` accuracy and exact
-    // `1T == NT` determinism while accelerating 3D PEEC sweeps by 3x-5x!
+    // Electrically small thick-metal sweeps can reuse three panel condensations
+    // at the endpoints and midpoint of log(f). The adjoint needs the panel
+    // fields at each frequency and therefore does its own full condensations.
     let has_3d_panels = model
         .panel_cache
         .as_ref()
@@ -1348,7 +1579,9 @@ fn solve_peec_single_freq(
 // ============================================================================
 
 /// Computes the oriented frame `(origin, u2, v2, len_u, len_v)` of a 4-vertex quad.
-fn oriented_quad_frame(shape: &ConductorShape) -> Option<([f64; 2], [f64; 2], [f64; 2], f64, f64)> {
+pub(crate) fn oriented_quad_frame(
+    shape: &ConductorShape,
+) -> Option<([f64; 2], [f64; 2], [f64; 2], f64, f64)> {
     if shape.polygon.outer.len() != 4 || !shape.polygon.holes.is_empty() {
         return None;
     }
@@ -1388,7 +1621,7 @@ fn oriented_quad_frame(shape: &ConductorShape) -> Option<([f64; 2], [f64; 2], [f
 
 /// Exact Euclidean distance (meters) from 2D point `(x_m, y_m)` to `poly` (`0.0` if inside).
 /// Eliminates integer 1 nm rounding false-negatives on 45° diagonal polygon boundaries!
-fn point_dist_to_polygon_m(poly: &rustems_geom::Polygon2Nm, x_m: f64, y_m: f64) -> f64 {
+fn point_dist_to_polygon_m(poly: &Polygon2Nm, x_m: f64, y_m: f64) -> f64 {
     let pt_nm = Point2Nm::new(
         (x_m / NM_TO_M).round() as i64,
         (y_m / NM_TO_M).round() as i64,
@@ -4522,7 +4755,7 @@ pub(crate) fn assemble_condensed_p_matrix<'a, F>(
     lookup_table: F,
     h_scale: f64,
     need_lift_state: bool,
-) -> Result<(Vec<Complex64>, Option<PanelLiftState>)>
+) -> Result<(Vec<Complex64>, Option<(PanelLiftState, FactoredComplexCpu)>)>
 where
     F: Fn(f64, f64) -> &'a RadialGreenTable + Sync,
 {
@@ -4685,6 +4918,8 @@ where
     }
 
     // Solve P_surf * X = B  =>  X = P_surf^{-1} B (ns x nn)
+    #[cfg(test)]
+    crate::dense_linalg::TEST_LU_COUNT.update(|n| n + 1);
     let lu_surf = p_surf.partial_piv_lu();
     let x_mat = lu_surf.solve(&b_mat);
 
@@ -4714,6 +4949,8 @@ where
     for i in 0..nn {
         eye.write(i, i, c64::new(1.0, 0.0));
     }
+    #[cfg(test)]
+    crate::dense_linalg::TEST_LU_COUNT.update(|n| n + 1);
     let p_eff_mat = c_node.partial_piv_lu().solve(&eye);
     let mut p_eff = vec![Complex64::new(0.0, 0.0); nn * nn];
     for i in 0..nn {
@@ -4751,12 +4988,15 @@ where
                 lift_mat[f * nn + col] = Complex64::new(v.re, v.im);
             }
         }
-        Some(PanelLiftState {
-            panels: panels.to_vec(),
-            lift_mat,
-            n_panels: ns,
-            n_nodes: nn,
-        })
+        Some((
+            PanelLiftState {
+                panels: panels.to_vec(),
+                lift_mat,
+                n_panels: ns,
+                n_nodes: nn,
+            },
+            FactoredComplexCpu::from_lu(ns, lu_surf),
+        ))
     } else {
         None
     };
@@ -5206,5 +5446,37 @@ mod tests {
             (cm12_ff - 4.3108) / 4.3108 * 100.0,
             (c1g_ff - 7.9281) / 7.9281 * 100.0,
         );
+    }
+
+    #[test]
+    fn ribbon_decomposer_splits_mitered_l_and_skips_rects() {
+        // 4-vertex rectangle must stay untouched.
+        assert!(try_decompose_ribbon_rects(&Polygon2Nm::rect(0, 0, 50_000, 6_000)).is_none());
+
+        // 6-vertex 90-degree mitered L-bend (width 6 um, two 40 um legs).
+        let l_bend = Polygon2Nm {
+            outer: vec![
+                Point2Nm::new(0, 0),
+                Point2Nm::new(40_000, 0),
+                Point2Nm::new(40_000, 40_000),
+                Point2Nm::new(34_000, 40_000),
+                Point2Nm::new(34_000, 6_000),
+                Point2Nm::new(0, 6_000),
+            ],
+            holes: Vec::new(),
+        };
+        let rects = try_decompose_ribbon_rects(&l_bend).expect("L-bend ribbon decomposes");
+        assert_eq!(rects.len(), 2);
+        // Reversed winding yields the exact same canonical decomposition.
+        let mut rev = l_bend.clone();
+        rev.outer.reverse();
+        assert_eq!(try_decompose_ribbon_rects(&rev).unwrap(), rects);
+
+        // Polygon with a hole must not be treated as a ribbon.
+        let mut with_hole = l_bend;
+        with_hole
+            .holes
+            .push(Polygon2Nm::rect(2_000, 2_000, 4_000, 4_000).outer);
+        assert!(try_decompose_ribbon_rects(&with_hole).is_none());
     }
 }

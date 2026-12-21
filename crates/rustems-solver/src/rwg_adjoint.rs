@@ -1406,6 +1406,12 @@ fn build_rwg_geom_perturbation(
     kind: &AdjointParamKind,
 ) -> Result<Option<RwgGeomPerturb>> {
     let h = match kind {
+        AdjointParamKind::ScenePair { .. } => {
+            return Err(SolverError::Coded {
+                code: "EMS_ADJOINT_PARAM",
+                message: "scene_pair requires --tier peec".into(),
+            });
+        }
         AdjointParamKind::ShapeWidth { .. }
         | AdjointParamKind::ShapeShift { .. }
         | AdjointParamKind::ViaShift { .. }

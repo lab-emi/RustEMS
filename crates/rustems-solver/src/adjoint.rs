@@ -3,24 +3,25 @@
 
 //! Analytical / Semi-Analytical Reciprocal Adjoint Sensitivity Engine for Differentiable EM.
 //!
-//! Exploiting the exact complex-symmetric Mixed-Potential PEEC / Full-Wave MPIE formulation
-//! ($Z_{\text{sys}} = Z_b + \frac{1}{j\omega} A^T P A = Z_{\text{sys}}^T$), the exact gradient
-//! of the open-circuit port impedance matrix with respect to ANY physical layout or stackup
-//! parameter $\theta_k$ collapses to two ultra-fast reciprocal bilinear forms:
+//! For a reciprocal PEEC system with fixed incidence and port excitation, changes
+//! to the branch impedance and potential kernels give two bilinear forms:
 //!
 //! $$\frac{\partial Z_{\text{port}}[q, p]}{\partial \theta_k}
 //!   = I_{b,q}^T \frac{\partial Z_b}{\partial \theta_k} I_{b,p}
 //!   + \frac{1}{j\omega} q_q^T \frac{\partial P}{\partial \theta_k} q_p$$
 //!
 //! where $q_p = e_p - A I_{b,p}$ is the nodal charge-current vector already obtained from the
-//! forward solve. Consequently:
-//! - **ZERO extra LU factorizations** are required regardless of the number of parameters $K$.
-//! - **Sparse active-set contraction** touches ONLY nodes and branches perturbed by $\theta_k$
-//!   ($O(M N)$ instead of $O(N^3)$ LU), so 20 simultaneous parameters add `< 15%` wall time.
-//! - **Topology-invariant shape derivatives** keep the mesh graph $A$ and port incidence $e_p$
-//!   strictly fixed (zero remeshing noise) and match full central finite differences to `< 1e-6`.
+//! forward solve. PEEC polygon derivatives rebuild both geometries and check that
+//! mesh incidence and port excitations are unchanged. Finite-step corrections
+//! use the same nominal factors regardless of the number of polygon parameters.
+
+#[cfg(test)]
+mod regression;
+mod remesh;
+mod response;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::time::Instant;
 
 use num_complex::Complex64;
@@ -34,7 +35,7 @@ use rustems_stack::{
 use serde::{Deserialize, Serialize};
 
 use crate::config::{ExecutionDeviceInfo, SolveConfig, SolverTier};
-use crate::dense_linalg::solve_complex_dense;
+use crate::dense_linalg::{FactoredComplexCpu, solve_complex_dense};
 use crate::error::{Result, SolverError};
 use crate::layered_green::{RadialGreenTable, StratifiedMedium};
 use crate::mpie::{
@@ -100,6 +101,12 @@ pub enum AdjointParamKind {
     RadialScale {
         shape_ids: Vec<u32>,
         center_xy_m: [f64; 2],
+    },
+    /// Central PEEC kernel difference from two caller-supplied, topology-preserving scenes.
+    ScenePair {
+        plus_scene: PathBuf,
+        minus_scene: PathBuf,
+        delta: f64,
     },
     /// Lateral translation of vertical via barrels along `dir_xy` (meters) — models GCPW via-fence
     /// offset or via pitch.
@@ -205,6 +212,14 @@ pub struct AdjointSolveOutput {
     pub gradients: Vec<ParamGradientReport>,
 }
 
+struct PortSample {
+    freq_hz: f64,
+    omega: f64,
+    z_port: CMat,
+    s_mat: CMat,
+    used_metal: bool,
+}
+
 /// Internal forward state retained at a single frequency for zero-factorization adjoint evaluation.
 struct ForwardFreqState {
     freq_hz: f64,
@@ -221,6 +236,7 @@ struct ForwardFreqState {
     /// and the exact surface panels for zero-factorization reciprocal adjoint contraction.
     panels: Option<Vec<SurfacePanel>>,
     q_panel: Option<Vec<Vec<Complex64>>>,
+    factors: Option<response::Factors>,
     used_metal: bool,
 }
 
@@ -291,8 +307,8 @@ struct GeomPerturb {
     active_branch_mask: Vec<bool>,
 }
 
-/// Solves `scene` across `cfg.sweep` and computes exact reciprocal adjoint sensitivities for all
-/// parameters in `params` with ZERO extra matrix factorizations!
+/// Solve `scene` across the sweep and compute the requested reciprocal sensitivities.
+/// PEEC polygon and scene-pair parameters reuse the nominal factorizations.
 pub fn solve_with_adjoint(
     scene: &Scene,
     cfg: &SolveConfig,
@@ -303,6 +319,16 @@ pub fn solve_with_adjoint(
         SolverTier::Peec => SolverTier::Peec,
         SolverTier::FullWave | SolverTier::Auto => SolverTier::FullWave,
     };
+    if resolved_tier != SolverTier::Peec
+        && params
+            .iter()
+            .any(|p| matches!(p.kind, AdjointParamKind::ScenePair { .. }))
+    {
+        return Err(SolverError::Coded {
+            code: "EMS_ADJOINT_PARAM",
+            message: "scene_pair requires --tier peec".into(),
+        });
+    }
     if resolved_tier == SolverTier::FullWave && scene.bondwires.is_empty() {
         return crate::rwg_adjoint::solve_rwg_with_adjoint(scene, cfg, params, device_choice);
     }
@@ -323,8 +349,7 @@ pub fn solve_with_adjoint(
     )
 }
 
-/// Lower-level entry point reusing an already-built `PeecModel` (also used by FD verification
-/// so topology is guaranteed identical).
+/// Solve from an already-built nominal PEEC or MPIE model.
 fn solve_model_with_adjoint(
     scene: &Scene,
     model: &PeecModel,
@@ -347,28 +372,104 @@ fn solve_model_with_adjoint(
     let (_, rho_min, rho_max) = compute_model_radial_bounds(model);
     let h_scale = (rho_min * 20.0).max(1.0e-8);
 
-    // 1. Forward solve across all frequencies (parallelized deterministically).
-    let t_fwd = Instant::now();
-    let fwd_states: Result<Vec<ForwardFreqState>> = freqs
-        .par_iter()
-        .map(|&freq_hz| {
-            solve_forward_state(
-                scene,
-                model,
-                freq_hz,
-                &z_bits,
-                rho_min,
-                rho_max,
-                h_scale,
-                full_wave,
-                allow_metal,
-                cfg.gpu_crossover_n,
-            )
+    let t_prep = Instant::now();
+    let pairs = params
+        .iter()
+        .map(|p| {
+            if !full_wave && remesh::uses_remesh(&p.kind) {
+                let (_, _, plus, minus, h) = remesh::build_pair(scene, cfg, model, &p.kind)?;
+                Ok(Some(response::Pair::new(plus, minus, h)))
+            } else {
+                Ok(None)
+            }
         })
-        .collect();
-    let fwd_states = fwd_states?;
-    let forward_wall_ms = t_fwd.elapsed().as_secs_f64() * 1.0e3;
+        .collect::<Result<Vec<_>>>()?;
+    let retain = pairs.iter().any(Option::is_some);
 
+    let geom_perturbs: Vec<Option<GeomPerturb>> = params
+        .iter()
+        .zip(&pairs)
+        .map(|(p, pair)| {
+            if pair.is_some() {
+                Ok(None)
+            } else {
+                build_geom_perturbation(scene, model, &p.kind)
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let stack_thick_perturbs: Vec<Option<StackThickPerturb>> = params
+        .par_iter()
+        .map(|p| build_stack_thick_perturbation(scene, cfg, full_wave, &p.kind))
+        .collect::<Result<Vec<_>>>()?;
+
+    let n_f = freqs.len();
+    let n_k = params.len();
+    let mut adjoint_time = t_prep.elapsed();
+    let mut forward_time = std::time::Duration::ZERO;
+    let mut fwd_states = Vec::with_capacity(n_f);
+    let mut dz_results = Vec::with_capacity(n_f * n_k);
+    // Bound the number of live dense LU factors by the frequency parallelism.
+    // Once a batch has been contracted, only its small port matrices are needed.
+    for batch in freqs.chunks(rayon::current_num_threads()) {
+        let start = Instant::now();
+        let states = batch
+            .par_iter()
+            .map(|&f| {
+                solve_forward_state(
+                    scene,
+                    model,
+                    f,
+                    &z_bits,
+                    rho_min,
+                    rho_max,
+                    h_scale,
+                    full_wave,
+                    allow_metal,
+                    cfg.gpu_crossover_n,
+                    retain,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        forward_time += start.elapsed();
+        let start = Instant::now();
+        let changes = (0..states.len() * n_k)
+            .into_par_iter()
+            .map(|index| {
+                let st = &states[index / n_k];
+                let ki = index % n_k;
+                if let Some(pair) = &pairs[ki] {
+                    return pair.gradient(scene, model, st, rho_min, rho_max);
+                }
+                let dz = eval_dz_port_dp(
+                    scene,
+                    cfg,
+                    model,
+                    st,
+                    &params[ki].kind,
+                    geom_perturbs[ki].as_ref(),
+                    stack_thick_perturbs[ki].as_ref(),
+                    &z_bits,
+                    rho_min,
+                    rho_max,
+                    h_scale,
+                    full_wave,
+                )?;
+                let ds = chain_rule_ds_from_dz(&st.s_mat, &dz, &z0);
+                Ok((dz, ds))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        dz_results.extend(changes);
+        fwd_states.extend(states.into_iter().map(|st| PortSample {
+            freq_hz: st.freq_hz,
+            omega: st.omega,
+            z_port: st.z_port,
+            s_mat: st.s_mat,
+            used_metal: st.used_metal,
+        }));
+        adjoint_time += start.elapsed();
+    }
+    let forward_wall_ms = forward_time.as_secs_f64() * 1e3;
+    let t_adj = Instant::now();
     let any_gpu = fwd_states.iter().any(|s| s.used_metal);
     if !any_gpu {
         device_info.gpu_used = false;
@@ -381,46 +482,6 @@ fn solve_model_with_adjoint(
             "metal blocked complex LU Schur-complement + f64 iterative refinement".into();
     }
 
-    // 2. Precompute topology-invariant sparse geometric & stackup-thickness perturbations ONCE across all frequencies.
-    let t_adj = Instant::now();
-    let geom_perturbs: Vec<Option<GeomPerturb>> = params
-        .iter()
-        .map(|p| build_geom_perturbation(scene, model, &p.kind))
-        .collect::<Result<Vec<_>>>()?;
-    let stack_thick_perturbs: Vec<Option<StackThickPerturb>> = params
-        .par_iter()
-        .map(|p| build_stack_thick_perturbation(scene, cfg, full_wave, &p.kind))
-        .collect::<Result<Vec<_>>>()?;
-
-    // 3. Evaluate reciprocal adjoint dZ_port/dp_k across all (freq, param) pairs with ZERO LU solves!
-    //    Parallelize over parameters * frequencies deterministically.
-    let n_f = freqs.len();
-    let n_k = params.len();
-    let tasks: Vec<(usize, usize)> = (0..n_k)
-        .flat_map(|ki| (0..n_f).map(move |fi| (ki, fi)))
-        .collect();
-
-    let dz_results: Result<Vec<CMat>> = tasks
-        .par_iter()
-        .map(|&(ki, fi)| {
-            eval_dz_port_dp(
-                scene,
-                cfg,
-                model,
-                &fwd_states[fi],
-                &params[ki].kind,
-                geom_perturbs[ki].as_ref(),
-                stack_thick_perturbs[ki].as_ref(),
-                &z_bits,
-                rho_min,
-                rho_max,
-                h_scale,
-                full_wave,
-            )
-        })
-        .collect();
-    let dz_results = dz_results?;
-
     // 4. Chain rule dZ_port/dp -> dS/dp, dL/dp, dR/dp, dQ/dp, dZ0/dp, dLoss_dB/dp, dSRF/dp.
     let mut gradients = Vec::with_capacity(n_k);
     for (ki, param) in params.iter().enumerate() {
@@ -429,8 +490,7 @@ fn solve_model_with_adjoint(
         let mut dim_zdd_dp_vals = Vec::with_capacity(n_f);
         for fi in 0..n_f {
             let st = &fwd_states[fi];
-            let dz = &dz_results[ki * n_f + fi];
-            let ds = chain_rule_ds_from_dz(&st.s_mat, dz, &z0);
+            let (dz, ds) = &dz_results[fi * n_k + ki];
 
             let (zdd, dzdd) = extract_zdd_and_dzdd(&st.z_port, dz);
             im_zdd_vals.push(zdd.im);
@@ -446,7 +506,7 @@ fn solve_model_with_adjoint(
             };
 
             let (dz0_ohm_dp, dloss_db_dp) = if np == 2 {
-                let (dz0, dloss) = chain_rule_tline_2port(&st.s_mat, &ds, z0[0]);
+                let (dz0, dloss) = chain_rule_tline_2port(&st.s_mat, ds, z0[0]);
                 (Some(dz0), Some(dloss))
             } else {
                 (None, None)
@@ -496,7 +556,7 @@ fn solve_model_with_adjoint(
             per_freq,
         });
     }
-    let adjoint_wall_ms = t_adj.elapsed().as_secs_f64() * 1.0e3;
+    let adjoint_wall_ms = (adjoint_time + t_adj.elapsed()).as_secs_f64() * 1.0e3;
 
     let network = NetworkData {
         num_ports: np,
@@ -544,11 +604,19 @@ pub fn verify_adjoint_vs_fd(
         let mut max_ref = 0.0_f64;
         let mut sign_ok = true;
 
-        // Build full independent +/-h forward solves (full LU factorization at +h and -h!)
-        // sharing the exact radial table bounds (rho_min, rho_max) of the forward solve so
-        // spline knot placement is 100% invariant between forward, adjoint, and FD!
+        // A remeshed oracle uses the same bounds a standalone forward run would select.
         let (sc_p, sc_m, mod_p, mod_m, h) =
             build_fd_perturbed_pair(scene, cfg, &model, full_wave, &param.kind)?;
+        let bounds = |trial: &PeecModel| {
+            if !full_wave && remesh::uses_remesh(&param.kind) {
+                let (_, lo, hi) = compute_model_radial_bounds(trial);
+                (lo, hi, (lo * 20.).max(1e-8))
+            } else {
+                (rho_min, rho_max, h_scale)
+            }
+        };
+        let bp = bounds(&mod_p);
+        let bm = bounds(&mod_m);
         let zl_p = collect_z_bits(&mod_p);
         let zl_m = collect_z_bits(&mod_m);
         for (fi, &freq_hz) in freqs.iter().enumerate() {
@@ -557,24 +625,26 @@ pub fn verify_adjoint_vs_fd(
                 &mod_p,
                 freq_hz,
                 &zl_p,
-                rho_min,
-                rho_max,
-                h_scale,
+                bp.0,
+                bp.1,
+                bp.2,
                 full_wave,
                 false,
                 cfg.gpu_crossover_n,
+                false,
             )?;
             let st_m = solve_forward_state(
                 &sc_m,
                 &mod_m,
                 freq_hz,
                 &zl_m,
-                rho_min,
-                rho_max,
-                h_scale,
+                bm.0,
+                bm.1,
+                bm.2,
                 full_wave,
                 false,
                 cfg.gpu_crossover_n,
+                false,
             )?;
             let inv_2h = 0.5 / h;
             let adj_ds = &adj_out.gradients[ki].per_freq[fi].ds_dp;
@@ -615,29 +685,16 @@ pub fn verify_adjoint_vs_fd(
 // Single-Frequency Forward State Assembly (Shared by PEEC & Full-Wave MPIE)
 // ============================================================================
 
-#[allow(clippy::too_many_arguments)]
-fn solve_forward_state(
+type Tables = BTreeMap<(u64, u64), RadialGreenTable>;
+
+fn build_tables(
     scene: &Scene,
-    model: &PeecModel,
-    freq_hz: f64,
+    f_eff: f64,
     z_levels: &[u64],
     rho_min: f64,
     rho_max: f64,
-    h_scale: f64,
-    full_wave: bool,
-    allow_metal: bool,
-    gpu_crossover_n: usize,
-) -> Result<ForwardFreqState> {
-    let nb = model.branches.len();
-    let nn = model.nodes.len();
-    let np = model.ports.len();
-    let z0: Vec<f64> = model.ports.iter().map(|p| p.z0_ohm).collect();
-    let f_eff = freq_hz.max(1.0e5);
-    let omega = TWO_PI * f_eff;
-    let j = Complex64::new(0.0, 1.0);
-    let inv_jw = Complex64::new(0.0, -1.0 / omega);
-    let n_rad = if full_wave { 36 } else { 28 };
-
+    n_rad: usize,
+) -> Tables {
     let medium = StratifiedMedium::from_stackup(&scene.stackup, f_eff);
     let mut tables: BTreeMap<(u64, u64), RadialGreenTable> = BTreeMap::new();
     for (ia, &za) in z_levels.iter().enumerate() {
@@ -650,6 +707,75 @@ fn solve_forward_state(
                 .or_insert_with(|| medium.build_radial_table(za_m, zb_m, rho_min, rho_max, n_rad));
         }
     }
+    tables
+}
+
+/// Shared by the forward assembly and the two sparse changes to the branch matrix.
+fn branch_entry<'a>(
+    model: &PeecModel,
+    i: usize,
+    k: usize,
+    f_eff: f64,
+    full_wave: bool,
+    lookup: &impl Fn(f64, f64) -> &'a RadialGreenTable,
+) -> Complex64 {
+    let a = &model.branches[i];
+    let b = &model.branches[k];
+    if a.is_port_tie || b.is_port_tie {
+        return Complex64::new(if i == k { 1.0e-6 } else { 0.0 }, 0.);
+    }
+    if i != k
+        && (a.dir[0] * b.dir[0] + a.dir[1] * b.dir[1]).abs() <= 1.0e-12
+        && (a.dir[2] * b.dir[2]).abs() <= 1.0e-12
+    {
+        return Complex64::default();
+    }
+    let tbl = lookup(a.mid[2], b.mid[2]);
+    let free = model.l_free[i * model.branches.len() + k];
+    let mut z = if i == k {
+        branch_internal_impedance(a, f_eff)
+    } else {
+        Complex64::default()
+    };
+    let l = if full_wave {
+        if i == k {
+            mpie_branch_self_inductance(a, free, tbl, model.bottom_is_pec, model.z_bot_m)
+        } else {
+            mpie_branch_mutual_inductance(a, b, free, tbl, model.bottom_is_pec, model.z_bot_m)
+        }
+    } else {
+        z.im += bundle_common_mode_reactance(a, b, f_eff);
+        Complex64::new(free, 0.)
+            + branch_substrate_delta_inductance(a, b, tbl, model.bottom_is_pec, model.z_bot_m)
+    };
+    z + Complex64::new(0., TWO_PI * f_eff) * l
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_forward_state(
+    scene: &Scene,
+    model: &PeecModel,
+    freq_hz: f64,
+    z_levels: &[u64],
+    rho_min: f64,
+    rho_max: f64,
+    h_scale: f64,
+    full_wave: bool,
+    allow_metal: bool,
+    gpu_crossover_n: usize,
+    retain: bool,
+) -> Result<ForwardFreqState> {
+    let nb = model.branches.len();
+    let nn = model.nodes.len();
+    let np = model.ports.len();
+    let z0: Vec<f64> = model.ports.iter().map(|p| p.z0_ohm).collect();
+    let f_eff = freq_hz.max(1.0e5);
+    let omega = TWO_PI * f_eff;
+    let j = Complex64::new(0.0, 1.0);
+    let inv_jw = Complex64::new(0.0, -1.0 / omega);
+    let n_rad = if full_wave { 36 } else { 28 };
+
+    let tables = build_tables(scene, f_eff, z_levels, rho_min, rho_max, n_rad);
     let lookup_table = |za: f64, zb: f64| -> &RadialGreenTable {
         let qa = za.to_bits();
         let qb = zb.to_bits();
@@ -705,80 +831,19 @@ fn solve_forward_state(
     // Assemble Z_b(omega)
     let mut z_b = vec![Complex64::new(0.0, 0.0); nb * nb];
     for i in 0..nb {
-        let bi = &model.branches[i];
-        if bi.is_port_tie {
-            z_b[i * nb + i] = Complex64::new(1.0e-6, 0.0);
-            continue;
-        }
-        let z_int = branch_internal_impedance(bi, f_eff);
-        let dx_cm_ii = if !full_wave {
-            bundle_common_mode_reactance(bi, bi, f_eff)
-        } else {
-            0.0
-        };
-        let tbl_ii = lookup_table(bi.mid[2], bi.mid[2]);
-        if full_wave {
-            let l_ii = mpie_branch_self_inductance(
-                bi,
-                model.l_free[i * nb + i],
-                tbl_ii,
-                model.bottom_is_pec,
-                model.z_bot_m,
-            );
-            z_b[i * nb + i] = z_int + j * omega * l_ii;
-        } else {
-            let dl = branch_substrate_delta_inductance(
-                bi,
-                bi,
-                tbl_ii,
-                model.bottom_is_pec,
-                model.z_bot_m,
-            );
-            z_b[i * nb + i] = z_int
-                + Complex64::new(0.0, dx_cm_ii)
-                + j * omega * (Complex64::new(model.l_free[i * nb + i], 0.0) + dl);
-        }
-
-        for k in (i + 1)..nb {
-            let bk = &model.branches[k];
-            if bk.is_port_tie {
-                continue;
-            }
-            let dot_h = bi.dir[0] * bk.dir[0] + bi.dir[1] * bk.dir[1];
-            let dot_z = bi.dir[2] * bk.dir[2];
-            if dot_h.abs() <= 1.0e-12 && dot_z.abs() <= 1.0e-12 {
-                continue;
-            }
-            let tbl_ik = lookup_table(bi.mid[2], bk.mid[2]);
-            let z_ik = if full_wave {
-                let l_ik = mpie_branch_mutual_inductance(
-                    bi,
-                    bk,
-                    model.l_free[i * nb + k],
-                    tbl_ik,
-                    model.bottom_is_pec,
-                    model.z_bot_m,
-                );
-                j * omega * l_ik
-            } else {
-                let dl = branch_substrate_delta_inductance(
-                    bi,
-                    bk,
-                    tbl_ik,
-                    model.bottom_is_pec,
-                    model.z_bot_m,
-                );
-                let dx_cm_ik = bundle_common_mode_reactance(bi, bk, f_eff);
-                Complex64::new(0.0, dx_cm_ik)
-                    + j * omega * (Complex64::new(model.l_free[i * nb + k], 0.0) + dl)
-            };
-            z_b[i * nb + k] = z_ik;
-            z_b[k * nb + i] = z_ik;
+        for k in i..nb {
+            let z = branch_entry(model, i, k, f_eff, full_wave, &lookup_table);
+            z_b[i * nb + k] = z;
+            z_b[k * nb + i] = z;
         }
     }
 
     // Z_sys = Z_b + (1/jw) * A^T P A
-    let mut z_sys = z_b;
+    let mut z_sys = if full_wave {
+        std::mem::take(&mut z_b)
+    } else {
+        z_b.clone()
+    };
     for i in 0..nb {
         let u1 = model.branches[i].n_start;
         let v1 = model.branches[i].n_end;
@@ -831,7 +896,14 @@ fn solve_forward_state(
         rhs_cols.push(rhs);
     }
 
-    let (solutions, used_metal) = if nb > 0 {
+    let mut branch_lu = None;
+    let (solutions, used_metal) = if retain && nb > 0 {
+        // Only the CPU backend exposes reusable factors.
+        let lu = FactoredComplexCpu::factor(&z_sys, nb)?;
+        let currents = lu.solve(&rhs_cols)?;
+        branch_lu = Some(lu);
+        (currents, false)
+    } else if nb > 0 {
         let res = solve_complex_dense(&z_sys, nb, &rhs_cols, allow_metal, gpu_crossover_n)?;
         (res.solutions, res.used_metal_gpu)
     } else {
@@ -879,7 +951,8 @@ fn solve_forward_state(
         q_node.push(qv);
     }
 
-    let (panels, q_panel) = if let Some(lift) = lift_state {
+    let mut surface = None;
+    let (panels, q_panel) = if let Some((lift, lu)) = lift_state {
         let mut qp_all = Vec::with_capacity(np);
         for qv in &q_node {
             let mut qp = vec![Complex64::new(0.0, 0.0); lift.n_panels];
@@ -893,12 +966,20 @@ fn solve_forward_state(
             }
             qp_all.push(qp);
         }
+        if retain {
+            surface = Some((lift.lift_mat, lu));
+        }
         (Some(lift.panels), Some(qp_all))
     } else {
         (None, None)
     };
 
-    let s_mat = z_to_s(&z_port, &z0)?;
+    let mut s_mat = z_to_s(&z_port, &z0)?;
+    if !full_wave {
+        s_mat = response::stationary_s(
+            &s_mat, &z0, &z_b, &p_mat, &l_port_z, &solutions, &q_node, inv_jw, omega,
+        );
+    }
     Ok(ForwardFreqState {
         freq_hz: f_eff,
         omega,
@@ -910,6 +991,7 @@ fn solve_forward_state(
         q_node,
         panels,
         q_panel,
+        factors: retain.then_some(response::Factors { branch_lu, surface }),
         used_metal,
     })
 }
@@ -1130,6 +1212,7 @@ fn eval_dz_port_dp(
                 full_wave,
                 false,
                 usize::MAX,
+                false,
             )?;
             let inv_h = 1.0 / stp.h;
             for r in 0..np {
@@ -2757,6 +2840,9 @@ fn build_fd_perturbed_pair(
     full_wave: bool,
     kind: &AdjointParamKind,
 ) -> Result<(Scene, Scene, PeecModel, PeecModel, f64)> {
+    if !full_wave && remesh::uses_remesh(kind) {
+        return remesh::build_pair(scene, cfg, model, kind);
+    }
     match kind {
         AdjointParamKind::StackupThickness { dielectric } => {
             let di = find_dielectric_idx(&scene.stackup, dielectric)?;
@@ -3225,7 +3311,7 @@ mod tests {
 
     #[test]
     fn adjoint_inductor_radius_and_width_and_20_params_under_15_percent_overhead() {
-        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../fixtures/analytical/loop_1turn_octagonal.scene.json");
         let scene = Scene::load_json(&path, &ResourceLimits::default()).expect("load loop");
         let all_ids: Vec<u32> = scene.conductors.iter().map(|c| c.id).collect();

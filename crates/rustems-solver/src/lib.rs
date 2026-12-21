@@ -12,6 +12,7 @@ pub mod adjoint;
 pub mod afs;
 pub mod calibrate;
 pub mod config;
+pub mod dc;
 pub mod dense_linalg;
 pub mod error;
 pub mod layered_green;

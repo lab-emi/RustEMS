@@ -16,6 +16,13 @@ use rayon::prelude::*;
 
 use crate::error::{Result, SolverError};
 
+// The single-worker PEEC regression counts actual factorizations independently
+// of back-substitutions and of concurrently running tests.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_LU_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Result of solving a dense complex linear system `A X = B`.
 #[derive(Debug, Clone)]
 pub struct DenseSolveResult {
@@ -43,6 +50,10 @@ impl std::fmt::Debug for FactoredComplexCpu {
 }
 
 impl FactoredComplexCpu {
+    pub(crate) fn from_lu(n: usize, lu: faer::linalg::solvers::PartialPivLu<c64>) -> Self {
+        Self { n, lu }
+    }
+
     /// Factors row-major dense matrix `a_row_major` (`n x n`) deterministically (`Parallelism::None`).
     pub fn factor(a_row_major: &[Complex64], n: usize) -> Result<Self> {
         if a_row_major.len() != n * n {
@@ -65,6 +76,8 @@ impl FactoredComplexCpu {
             }
         }
         faer::set_global_parallelism(Parallelism::None);
+        #[cfg(test)]
+        TEST_LU_COUNT.update(|n| n + 1);
         let lu = a.partial_piv_lu();
         Ok(Self { n, lu })
     }
@@ -180,6 +193,8 @@ pub fn solve_complex_cpu(
     // Force deterministic single-thread faer kernels inside a frequency solve so outer
     // Rayon frequency parallelism is bit-exact (`1T == 4T == 12T`).
     faer::set_global_parallelism(Parallelism::None);
+    #[cfg(test)]
+    TEST_LU_COUNT.update(|n| n + 1);
     let lu = a.partial_piv_lu();
     let x = lu.solve(&b);
 

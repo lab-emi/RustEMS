@@ -1181,15 +1181,29 @@ fn resolve_terminal_spec(spec: &PortTerminalSpec, pads: &[PadRecord]) -> Result<
             x_mm,
             y_mm,
             width_mm,
+            edge_nm,
             direction_deg,
             net,
-        } => Ok(PortTerminal {
-            layer: layer.clone(),
-            center_nm: Point2Nm::new(mm_to_nm(*x_mm), mm_to_nm(*y_mm)),
-            width_nm: mm_to_nm(*width_mm).max(1_000),
-            direction_deg: *direction_deg,
-            net: net.clone(),
-        }),
+        } => {
+            let (center_nm, width_nm) = if let Some([x0, y0, x1, y1]) = edge_nm {
+                (
+                    Point2Nm::new(x0.midpoint(*x1), y0.midpoint(*y1)),
+                    (((*x1 - *x0) as f64).hypot((*y1 - *y0) as f64)).round() as i64,
+                )
+            } else {
+                (
+                    Point2Nm::new(mm_to_nm(*x_mm), mm_to_nm(*y_mm)),
+                    mm_to_nm(*width_mm),
+                )
+            };
+            Ok(PortTerminal {
+                layer: layer.clone(),
+                center_nm,
+                width_nm: width_nm.max(1_000),
+                direction_deg: *direction_deg,
+                net: net.clone(),
+            })
+        }
     }
 }
 
