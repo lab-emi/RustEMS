@@ -9,7 +9,9 @@ Extract RF networks from layouts and board geometries. Record the solver and sta
 
 ## Scope
 
-The historical v0.2.0 campaign is dated December 22, 2026 in the payload. It ran a v0.1.0 binary with `source_modified=true` and used stored Palace results. The calibration target was a held-out simulated corner. The RF examples demonstrate gradient co-design.
+<!-- facts:RustEMS -->
+The v0.2.0 campaign is dated 2026-12-22 in the payload. It ran `0.1.0` with `source_modified=true` and used stored Palace results. The calibration target was a held-out simulated corner. The RF examples demonstrate gradient co-design.
+<!-- /facts:RustEMS -->
 
 ## Read the guides
 
