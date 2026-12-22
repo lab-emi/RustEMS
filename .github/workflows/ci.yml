@@ -15,16 +15,16 @@ concurrency:
 jobs:
   portable:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 70
     defaults:
       run:
         working-directory: RustEMS
     env:
       CARGO_BUILD_JOBS: "2"
-      RUST_TEST_THREADS: "2"
+      # The solver tests use the shared Rayon pool and include a wall-time gate.
+      # Run one test at a time while keeping intra-solve parallelism enabled.
+      RUST_TEST_THREADS: "1"
       CARGO_INCREMENTAL: "0"
-      CARGO_PROFILE_TEST_OPT_LEVEL: "1"
-      CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -50,10 +50,6 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo build --locked --workspace
       - name: Run the README example without a PDK
-        env:
-          CARGO_PROFILE_RELEASE_LTO: "off"
-          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
-          CARGO_PROFILE_RELEASE_DEBUG: "0"
-          CARGO_PROFILE_RELEASE_OPT_LEVEL: "0"
         run: cargo run --locked --release --bin rustems -- solve --help
-      - run: cargo test --workspace --locked --no-fail-fast
+      - name: Run the full optimized suite including the adjoint overhead limit
+        run: cargo test --workspace --locked --release --no-fail-fast -- --show-output
