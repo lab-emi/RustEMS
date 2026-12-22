@@ -8,8 +8,9 @@ use std::f64::consts::PI;
 use std::fmt::Write as _;
 
 use faer::Mat;
-use faer::complex_native::c64;
-use faer::prelude::{SolverCore, SpSolverLstsq};
+use faer::c64;
+use faer::linalg::solvers::DenseSolveCore;
+use faer::prelude::SolveLstsq;
 use num_complex::Complex64;
 use serde::{Deserialize, Serialize};
 
@@ -552,7 +553,7 @@ fn build_real_state_space(
     let mut d = Mat::<f64>::zeros(n, n);
     for r in 0..n {
         for col in 0..n {
-            d.write(r, col, model.d_matrix.get(r, col).re);
+            d[(r, col)] = model.d_matrix.get(r, col).re;
         }
     }
     let mut s_off = 0usize;
@@ -561,10 +562,10 @@ fn build_real_state_space(
         let p = model.poles[idx] * inv_w;
         if p.im.abs() < 1.0e-6 * p.re.abs().max(1.0e-6) || idx + 1 >= m {
             for j in 0..n {
-                a.write(s_off, s_off, p.re);
-                b.write(s_off, j, 1.0);
+                a[(s_off, s_off)] = p.re;
+                b[(s_off, j)] = 1.0;
                 for i in 0..n {
-                    c.write(i, s_off, model.residues[idx].get(i, j).re * inv_w);
+                    c[(i, s_off)] = model.residues[idx].get(i, j).re * inv_w;
                 }
                 s_off += 1;
             }
@@ -575,16 +576,16 @@ fn build_real_state_space(
             for j in 0..n {
                 let s0 = s_off;
                 let s1 = s_off + 1;
-                a.write(s0, s0, -alpha);
-                a.write(s0, s1, beta);
-                a.write(s1, s0, -beta);
-                a.write(s1, s1, -alpha);
-                b.write(s0, j, 2.0);
-                b.write(s1, j, 0.0);
+                a[(s0, s0)] = -alpha;
+                a[(s0, s1)] = beta;
+                a[(s1, s0)] = -beta;
+                a[(s1, s1)] = -alpha;
+                b[(s0, j)] = 2.0;
+                b[(s1, j)] = 0.0;
                 for i in 0..n {
                     let r_ij = model.residues[idx].get(i, j) * inv_w;
-                    c.write(i, s0, r_ij.re);
-                    c.write(i, s1, r_ij.im);
+                    c[(i, s0)] = r_ij.re;
+                    c[(i, s1)] = r_ij.im;
                 }
                 s_off += 2;
             }
@@ -634,8 +635,8 @@ pub fn check_hamiltonian_passivity(model: &RationalModel) -> Result<HamiltonianP
     let mut r_mat = dt * &d;
     let mut s_mat = &d * dt;
     for i in 0..n {
-        r_mat.write(i, i, r_mat.read(i, i) - 1.0);
-        s_mat.write(i, i, s_mat.read(i, i) - 1.0);
+        r_mat[(i, i)] -= 1.0;
+        s_mat[(i, i)] -= 1.0;
     }
     let r_inv = r_mat.partial_piv_lu().inverse();
     let s_inv = s_mat.partial_piv_lu().inverse();
@@ -648,15 +649,18 @@ pub fn check_hamiltonian_passivity(model: &RationalModel) -> Result<HamiltonianP
     let mut ham = Mat::<f64>::zeros(2 * ns, 2 * ns);
     for r in 0..ns {
         for col in 0..ns {
-            let v11 = m11.read(r, col);
-            ham.write(r, col, v11);
-            ham.write(r, ns + col, m12.read(r, col));
-            ham.write(ns + r, col, m21.read(r, col));
-            ham.write(ns + r, ns + col, -m11.read(col, r));
+            let v11 = m11[(r, col)];
+            ham[(r, col)] = v11;
+            ham[(r, ns + col)] = m12[(r, col)];
+            ham[(ns + r, col)] = m21[(r, col)];
+            ham[(ns + r, ns + col)] = -m11[(col, r)];
         }
     }
 
-    let mut eigs = ham.eigenvalues::<c64>();
+    let mut eigs = ham.eigenvalues().map_err(|_| NetworkError::Coded {
+        code: "EMS_NET_DECOMPOSITION",
+        message: "eigenvalues did not converge".into(),
+    })?;
     // A floating island reflects its common mode perfectly at DC. Each
     // unit singular value at zero contributes a double root of det(I-S*S)
     // there. Deflate only those endpoint roots, leaving the Hamiltonian
@@ -664,10 +668,13 @@ pub fn check_hamiltonian_passivity(model: &RationalModel) -> Result<HamiltonianP
     let mut endpoint_roots = 0;
     if (dc_max_sv - 1.0).abs() <= 1e-12 {
         let s0 = Mat::from_fn(n, n, |i, j| dc.get(i, j).re);
-        let svd = s0.thin_svd();
+        let svd = s0.thin_svd().map_err(|_| NetworkError::Coded {
+            code: "EMS_NET_DECOMPOSITION",
+            message: "thin_svd did not converge".into(),
+        })?;
         endpoint_roots = 2
             * (0..n)
-                .filter(|&i| (svd.s_diagonal().read(i) - 1.0).abs() <= 1e-12)
+                .filter(|&i| (svd.S().column_vector()[i] - 1.0).abs() <= 1e-12)
                 .count();
         eigs.sort_by(|x, y| x.re.hypot(x.im).total_cmp(&y.re.hypot(y.im)));
     }
@@ -808,7 +815,7 @@ fn enforce_hamiltonian_passivity(
                 }
             }
         } else {
-            model.d_matrix = project_cmat_passive(&model.d_matrix, 0.99999);
+            model.d_matrix = project_cmat_passive(&model.d_matrix, 0.99999)?;
         }
     }
     let poles_n: Vec<Complex64> = model.poles.iter().map(|&p| p * inv_w).collect();
@@ -831,14 +838,14 @@ fn enforce_hamiltonian_passivity(
                 let v2 = phi_train[fi * m + c2];
                 acc += v1.re * v2.re + v1.im * v2.im;
             }
-            gram.write(c1, c2, acc);
-            gram.write(c2, c1, acc);
+            gram[(c1, c2)] = acc;
+            gram[(c2, c1)] = acc;
         }
     }
-    let tr_avg = (0..m).map(|i| gram.read(i, i)).sum::<f64>() / (m.max(1) as f64);
+    let tr_avg = (0..m).map(|i| gram[(i, i)]).sum::<f64>() / (m.max(1) as f64);
     let reg = (1.0e-12 * tr_avg).max(1.0e-12);
     for i in 0..m {
-        gram.write(i, i, gram.read(i, i) + reg);
+        gram[(i, i)] += reg;
     }
     let gram_inv = gram.partial_piv_lu().inverse();
 
@@ -862,13 +869,16 @@ fn enforce_hamiltonian_passivity(
             for r in 0..n {
                 for col in 0..n {
                     let v = s_mat.get(r, col);
-                    fm.write(r, col, c64::new(v.re, v.im));
+                    fm[(r, col)] = c64::new(v.re, v.im);
                 }
             }
-            let svd = fm.thin_svd();
-            let u = svd.u();
-            let sval = svd.s_diagonal();
-            let v = svd.v();
+            let svd = fm.thin_svd().map_err(|_| NetworkError::Coded {
+                code: "EMS_NET_DECOMPOSITION",
+                message: "thin_svd did not converge".into(),
+            })?;
+            let u = svd.U();
+            let sval = svd.S().column_vector();
+            let v = svd.V();
             let s_norm = Complex64::new(0.0, (2.0 * PI * fv) * inv_w);
             let mut phi_v = if fv.is_finite() {
                 build_real_pole_basis(&[s_norm], &poles_n)
@@ -886,18 +896,18 @@ fn enforce_hamiltonian_passivity(
                 0.99999
             };
             for k in 0..n {
-                let sig = sval.read(k).re.abs();
+                let sig = sval[k].re.abs();
                 if sig <= cap {
                     continue;
                 }
                 let mut h_row = vec![0.0_f64; n_vars];
                 for (q, &(pi, pj)) in pairs.iter().enumerate() {
-                    let ui = Complex64::new(u.read(pi, k).re, u.read(pi, k).im);
-                    let vj = Complex64::new(v.read(pj, k).re, v.read(pj, k).im);
+                    let ui = Complex64::new(u[(pi, k)].re, u[(pi, k)].im);
+                    let vj = Complex64::new(v[(pj, k)].re, v[(pj, k)].im);
                     let mut weight_c = ui.conj() * vj;
                     if pi != pj {
-                        let uj = Complex64::new(u.read(pj, k).re, u.read(pj, k).im);
-                        let vi = Complex64::new(v.read(pi, k).re, v.read(pi, k).im);
+                        let uj = Complex64::new(u[(pj, k)].re, u[(pj, k)].im);
+                        let vi = Complex64::new(v[(pi, k)].re, v[(pi, k)].im);
                         weight_c += uj.conj() * vi;
                     }
                     let base = q * m;
@@ -922,7 +932,7 @@ fn enforce_hamiltonian_passivity(
                 for r in 0..m {
                     let mut acc = 0.0_f64;
                     for col in 0..m {
-                        acc += gram_inv.read(r, col) * h_rows[ci][base + col];
+                        acc += gram_inv[(r, col)] * h_rows[ci][base + col];
                     }
                     winv_ht[ci][base + r] = acc;
                 }
@@ -1028,27 +1038,30 @@ fn evaluate_broadband_max_sv_loc(model: &RationalModel, f_max: f64) -> Result<(f
 }
 
 /// Projects a complex symmetric scattering matrix onto the passive ball `sigma_max(S) <= cap`.
-fn project_cmat_passive(s: &CMat, cap: f64) -> CMat {
+fn project_cmat_passive(s: &CMat, cap: f64) -> Result<CMat> {
     let n = s.n;
     let mut m = Mat::<c64>::zeros(n, n);
     for r in 0..n {
         for c in 0..n {
             let v = s.get(r, c);
-            m.write(r, c, c64::new(v.re, v.im));
+            m[(r, c)] = c64::new(v.re, v.im);
         }
     }
-    let svd = m.thin_svd();
-    let u = svd.u();
-    let sval = svd.s_diagonal();
-    let v = svd.v();
+    let svd = m.thin_svd().map_err(|_| NetworkError::Coded {
+        code: "EMS_NET_DECOMPOSITION",
+        message: "thin_svd did not converge".into(),
+    })?;
+    let u = svd.U();
+    let sval = svd.S().column_vector();
+    let v = svd.V();
     let mut out = CMat::zeros(n);
     for r in 0..n {
         for c in 0..n {
             let mut acc = Complex64::new(0.0, 0.0);
             for k in 0..n {
-                let sk = sval.read(k).re.abs().min(cap);
-                let urk = u.read(r, k);
-                let vck = v.read(c, k);
+                let sk = sval[k].re.abs().min(cap);
+                let urk = u[(r, k)];
+                let vck = v[(c, k)];
                 let uk = Complex64::new(urk.re, urk.im);
                 let vkc = Complex64::new(vck.re, -vck.im);
                 acc += uk * sk * vkc;
@@ -1064,7 +1077,7 @@ fn project_cmat_passive(s: &CMat, cap: f64) -> CMat {
             out.set(c, r, avg);
         }
     }
-    out
+    Ok(out)
 }
 
 /// One Gustavsen relaxed Vector Fitting pole-relocation step:
@@ -1096,14 +1109,14 @@ fn vf_pole_relocation_step(
     for fi in 0..nf {
         for col in 0..m {
             let v = phi[fi * m + col];
-            a_base.write(2 * fi, col, v.re);
-            a_base.write(2 * fi + 1, col, v.im);
+            a_base[(2 * fi, col)] = v.re;
+            a_base[(2 * fi + 1, col)] = v.im;
         }
-        a_base.write(2 * fi, m, 1.0);
-        a_base.write(2 * fi + 1, m, 0.0);
+        a_base[(2 * fi, m)] = 1.0;
+        a_base[(2 * fi + 1, m)] = 0.0;
     }
     let qr_a = a_base.qr();
-    let q_mat = qr_a.compute_q();
+    let q_mat = qr_a.compute_Q();
 
     // For each channel, compute B_k = -F_k * [phi, 1], project onto Q2 = Q[:, (m+1)..]
     let q2_cols = (2 * nf).saturating_sub(m + 1);
@@ -1117,11 +1130,11 @@ fn vf_pole_relocation_step(
             let f_val = net.s_matrices[fi].get(pi, pj);
             for col in 0..m {
                 let v = -f_val * phi[fi * m + col];
-                b_k.write(2 * fi, col, v.re);
-                b_k.write(2 * fi + 1, col, v.im);
+                b_k[(2 * fi, col)] = v.re;
+                b_k[(2 * fi + 1, col)] = v.im;
             }
-            b_k.write(2 * fi, m, -f_val.re);
-            b_k.write(2 * fi + 1, m, -f_val.im);
+            b_k[(2 * fi, m)] = -f_val.re;
+            b_k[(2 * fi + 1, m)] = -f_val.im;
         }
         // Projected matrix P = Q2^T * B_k (q2_cols x (m+1))
         for r in 0..q2_cols {
@@ -1130,7 +1143,7 @@ fn vf_pole_relocation_step(
             for col in 0..n_cols {
                 let mut acc = 0.0_f64;
                 for t in 0..(2 * nf) {
-                    acc += q_mat.read(t, q_col) * b_k.read(t, col);
+                    acc += q_mat[(t, q_col)] * b_k[(t, col)];
                 }
                 row[col] = acc;
             }
@@ -1160,20 +1173,20 @@ fn vf_pole_relocation_step(
     let mut rhs = Mat::<f64>::zeros(total_rows, 1);
     for (r, row) in ls_rows.iter().enumerate() {
         for (c, &val) in row.iter().enumerate() {
-            mat.write(r, c, val);
+            mat[(r, c)] = val;
         }
     }
-    rhs.write(total_rows - 1, 0, scale_w);
+    rhs[(total_rows - 1, 0)] = scale_w;
 
     let sol = mat.qr().solve_lstsq(&rhs);
     let mut c_tilde = vec![0.0_f64; m];
     for i in 0..m {
-        c_tilde[i] = sol.read(i, 0);
+        c_tilde[i] = sol[(i, 0)];
         if !c_tilde[i].is_finite() {
             return Ok(poles.to_vec());
         }
     }
-    let mut d_sigma = sol.read(m, 0);
+    let mut d_sigma = sol[(m, 0)];
     if !d_sigma.is_finite() || d_sigma.abs() < 1.0e-3 {
         d_sigma = if d_sigma < 0.0 { -1.0e-3 } else { 1.0e-3 };
     }
@@ -1185,14 +1198,14 @@ fn vf_pole_relocation_step(
     while idx < m {
         let p = poles[idx];
         if p.im.abs() < 1.0e-6 * p.re.abs().max(1.0e-6) {
-            h_mat.write(idx, idx, p.re);
+            h_mat[(idx, idx)] = p.re;
             b_vec[idx] = 1.0;
             idx += 1;
         } else {
-            h_mat.write(idx, idx, p.re);
-            h_mat.write(idx, idx + 1, p.im);
-            h_mat.write(idx + 1, idx, -p.im);
-            h_mat.write(idx + 1, idx + 1, p.re);
+            h_mat[(idx, idx)] = p.re;
+            h_mat[(idx, idx + 1)] = p.im;
+            h_mat[(idx + 1, idx)] = -p.im;
+            h_mat[(idx + 1, idx + 1)] = p.re;
             b_vec[idx] = 2.0;
             b_vec[idx + 1] = 0.0;
             idx += 2;
@@ -1200,12 +1213,15 @@ fn vf_pole_relocation_step(
     }
     for i in 0..m {
         for j in 0..m {
-            h_mat.write(i, j, h_mat.read(i, j) - b_vec[i] * c_tilde[j] / d_sigma);
+            h_mat[(i, j)] -= b_vec[i] * c_tilde[j] / d_sigma;
         }
     }
 
     // Compute eigenvalues of real matrix H via faer eigendecomposition!
-    let eigs = h_mat.eigenvalues::<c64>();
+    let eigs = h_mat.eigenvalues().map_err(|_| NetworkError::Coded {
+        code: "EMS_NET_DECOMPOSITION",
+        message: "eigenvalues did not converge".into(),
+    })?;
     let mut new_poles: Vec<Complex64> = Vec::with_capacity(m);
     // A real matrix has conjugate pairs, but the eigensolver need not
     // return them next to each other. Never truncate a pair at odd order.
@@ -1263,14 +1279,14 @@ fn fit_residues_and_d(
             if r % 2 == 0 { f.re - target } else { f.im }
         });
         let x = qr.solve_lstsq(&rhs);
-        if (0..cols).any(|k| !x.read(k, 0).is_finite()) {
+        if (0..cols).any(|k| !x[(k, 0)].is_finite()) {
             return Err(NetworkError::Coded {
                 code: "EMS_NET_NONFINITE",
                 message: "rank deficient residue fit".into(),
             });
         }
         if dc.is_none() {
-            let d_val = Complex64::new(x.read(m, 0), 0.0);
+            let d_val = Complex64::new(x[(m, 0)], 0.0);
             d_matrix.set(pi, pj, d_val);
             d_matrix.set(pj, pi, d_val);
         }
@@ -1279,14 +1295,14 @@ fn fit_residues_and_d(
         while idx < m {
             let p = poles[idx];
             if p.im.abs() < 1.0e-6 * p.re.abs().max(1.0e-6) {
-                let r = Complex64::new(x.read(idx, 0), 0.0);
+                let r = Complex64::new(x[(idx, 0)], 0.0);
                 residues[idx].set(pi, pj, r);
                 residues[idx].set(pj, pi, r);
                 idx += 1;
             } else {
                 // Real basis was phi_1 = 1/(s-p) + 1/(s-p*), phi_2 = j/(s-p) - j/(s-p*)
                 // So x1*phi_1 + x2*phi_2 = (x1 + j*x2)/(s-p) + (x1 - j*x2)/(s-p*)!
-                let r_pos = Complex64::new(x.read(idx, 0), x.read(idx + 1, 0));
+                let r_pos = Complex64::new(x[(idx, 0)], x[(idx + 1, 0)]);
                 let r_neg = r_pos.conj();
                 residues[idx].set(pi, pj, r_pos);
                 residues[idx].set(pj, pi, r_pos);
@@ -1515,11 +1531,7 @@ mod tests {
         let mut jw_minus_a = Mat::<c64>::zeros(ns, ns);
         for r in 0..ns {
             for col in 0..ns {
-                jw_minus_a.write(
-                    r,
-                    col,
-                    c64::new(-a.read(r, col), if r == col { w_n } else { 0.0 }),
-                );
+                jw_minus_a[(r, col)] = c64::new(-a[(r, col)], if r == col { w_n } else { 0.0 });
             }
         }
         let inv_jw_a = jw_minus_a.partial_piv_lu().inverse();
@@ -1527,15 +1539,15 @@ mod tests {
         let mut c_c = Mat::<c64>::zeros(2, ns);
         for r in 0..ns {
             for col in 0..2 {
-                b_c.write(r, col, c64::new(b.read(r, col), 0.0));
-                c_c.write(col, r, c64::new(c.read(col, r), 0.0));
+                b_c[(r, col)] = c64::new(b[(r, col)], 0.0);
+                c_c[(col, r)] = c64::new(c[(col, r)], 0.0);
             }
         }
         let tf = &c_c * (&inv_jw_a * &b_c);
         let s_ref = model.eval_s(f_test);
         for r in 0..2 {
             for col in 0..2 {
-                let v_ss = Complex64::new(tf.read(r, col).re + dm.read(r, col), tf.read(r, col).im);
+                let v_ss = Complex64::new(tf[(r, col)].re + dm[(r, col)], tf[(r, col)].im);
                 assert!(
                     (v_ss - s_ref.get(r, col)).norm() < 1.0e-12,
                     "state-space mismatch at ({r},{col}): {v_ss} vs {}",

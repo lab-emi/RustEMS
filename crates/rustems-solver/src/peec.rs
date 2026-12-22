@@ -22,8 +22,8 @@ use std::collections::BTreeMap;
 use std::f64::consts::PI;
 
 use faer::Mat;
-use faer::complex_native::c64;
-use faer::prelude::SpSolver;
+use faer::c64;
+use faer::prelude::Solve;
 use num_complex::Complex64;
 use rayon::prelude::*;
 use rusteda_compute::device::DeviceChoice;
@@ -5175,18 +5175,18 @@ where
 
     let mut p_surf = Mat::<c64>::zeros(ns, ns);
     for (i, row) in upper_rows.into_iter().enumerate() {
-        p_surf.write(i, i, diag_vals[i]);
+        p_surf[(i, i)] = diag_vals[i];
         for (off, cval) in row.into_iter().enumerate() {
             let k = i + 1 + off;
-            p_surf.write(i, k, cval);
-            p_surf.write(k, i, cval);
+            p_surf[(i, k)] = cval;
+            p_surf[(k, i)] = cval;
         }
     }
 
     // Build sparse incidence matrix B (ns x nn): B[f, panels[f].node_idx] = 1.0
     let mut b_mat = Mat::<c64>::zeros(ns, nn);
     for (f, p) in panels.iter().enumerate() {
-        b_mat.write(f, p.node_idx, c64::new(1.0, 0.0));
+        b_mat[(f, p.node_idx)] = c64::new(1.0, 0.0);
     }
 
     // Solve P_surf * X = B  =>  X = P_surf^{-1} B (ns x nn)
@@ -5200,33 +5200,33 @@ where
     for (f, p) in panels.iter().enumerate() {
         let row_n = p.node_idx;
         for col_n in 0..nn {
-            let cur = c_node.read(row_n, col_n);
-            let add = x_mat.read(f, col_n);
-            c_node.write(row_n, col_n, c64::new(cur.re + add.re, cur.im + add.im));
+            let cur = c_node[(row_n, col_n)];
+            let add = x_mat[(f, col_n)];
+            c_node[(row_n, col_n)] = c64::new(cur.re + add.re, cur.im + add.im);
         }
     }
     // Symmetrize C_node to machine precision
     for i in 0..nn {
         for k in (i + 1)..nn {
-            let a = c_node.read(i, k);
-            let b = c_node.read(k, i);
+            let a = c_node[(i, k)];
+            let b = c_node[(k, i)];
             let sym = c64::new(0.5 * (a.re + b.re), 0.5 * (a.im + b.im));
-            c_node.write(i, k, sym);
-            c_node.write(k, i, sym);
+            c_node[(i, k)] = sym;
+            c_node[(k, i)] = sym;
         }
     }
 
     // Invert P_eff = C_node^{-1} (nn x nn)
     let mut eye = Mat::<c64>::zeros(nn, nn);
     for i in 0..nn {
-        eye.write(i, i, c64::new(1.0, 0.0));
+        eye[(i, i)] = c64::new(1.0, 0.0);
     }
     #[cfg(test)]
     crate::dense_linalg::TEST_LU_COUNT.update(|n| n + 1);
     let p_eff_mat = c_node.partial_piv_lu().solve(&eye);
     let mut p_eff = vec![Complex64::new(0.0, 0.0); nn * nn];
     for i in 0..nn {
-        let diag = p_eff_mat.read(i, i);
+        let diag = p_eff_mat[(i, i)];
         if !diag.re.is_finite() || !diag.im.is_finite() {
             return Err(SolverError::Coded {
                 code: "EMS_PEEC_SINGULAR_CAP",
@@ -5235,8 +5235,8 @@ where
         }
         p_eff[i * nn + i] = Complex64::new(diag.re, diag.im);
         for k in (i + 1)..nn {
-            let a = p_eff_mat.read(i, k);
-            let b = p_eff_mat.read(k, i);
+            let a = p_eff_mat[(i, k)];
+            let b = p_eff_mat[(k, i)];
             let sym = Complex64::new(0.5 * (a.re + b.re), 0.5 * (a.im + b.im));
             p_eff[i * nn + k] = sym;
             p_eff[k * nn + i] = sym;
@@ -5249,14 +5249,14 @@ where
         for i in 0..nn {
             for k in 0..nn {
                 let v = p_eff[i * nn + k];
-                p_eff_faer.write(i, k, c64::new(v.re, v.im));
+                p_eff_faer[(i, k)] = c64::new(v.re, v.im);
             }
         }
         let lift_faer = &x_mat * &p_eff_faer;
         let mut lift_mat = vec![Complex64::new(0.0, 0.0); ns * nn];
         for f in 0..ns {
             for col in 0..nn {
-                let v = lift_faer.read(f, col);
+                let v = lift_faer[(f, col)];
                 lift_mat[f * nn + col] = Complex64::new(v.re, v.im);
             }
         }

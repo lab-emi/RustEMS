@@ -372,7 +372,9 @@ mod tests {
         let sigma = 5.8e7;
         let t = 35.0e-6;
         let f = 28.0e9;
-        let h = 1.0e-7;
+        // A central difference balances O(h²) truncation and O(epsilon/h)
+        // cancellation at a step near the cube root of machine epsilon.
+        let h = f64::EPSILON.cbrt();
 
         let zp = surface_impedance(
             f,

@@ -6,8 +6,8 @@
 use std::f64::consts::PI;
 
 use faer::Mat;
-use faer::complex_native::c64;
-use faer::prelude::SpSolver;
+use faer::c64;
+use faer::prelude::Solve;
 use num_complex::Complex64;
 use serde::{Deserialize, Serialize};
 
@@ -78,10 +78,10 @@ impl CMat {
         let mut a = Mat::<c64>::zeros(n, n);
         let mut eye = Mat::<c64>::zeros(n, n);
         for i in 0..n {
-            eye.write(i, i, c64::new(1.0, 0.0));
+            eye[(i, i)] = c64::new(1.0, 0.0);
             for j in 0..n {
                 let v = self.get(i, j);
-                a.write(i, j, c64::new(v.re, v.im));
+                a[(i, j)] = c64::new(v.re, v.im);
             }
         }
         let lu = a.partial_piv_lu();
@@ -89,7 +89,7 @@ impl CMat {
         let mut out = Self::zeros(n);
         for i in 0..n {
             for j in 0..n {
-                let v = inv.read(i, j);
+                let v = inv[(i, j)];
                 if !v.re.is_finite() || !v.im.is_finite() {
                     return Err(NetworkError::Coded {
                         code: "EMS_NET_SINGULAR",
@@ -112,14 +112,17 @@ impl CMat {
         for i in 0..n {
             for j in 0..n {
                 let v = self.get(i, j);
-                a.write(i, j, c64::new(v.re, v.im));
+                a[(i, j)] = c64::new(v.re, v.im);
             }
         }
-        let svd = a.svd();
-        let s_col = svd.s_diagonal();
+        let svd = a.svd().map_err(|_| NetworkError::Coded {
+            code: "EMS_NET_DECOMPOSITION",
+            message: "svd did not converge".into(),
+        })?;
+        let s_col = svd.S().column_vector();
         let mut smax = 0.0_f64;
         for i in 0..n {
-            let v = s_col.read(i).re.abs();
+            let v = s_col[i].re.abs();
             if !v.is_finite() {
                 return Err(NetworkError::Coded {
                     code: "EMS_NET_NONFINITE",

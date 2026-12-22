@@ -8,9 +8,9 @@
 //!   `cgemm_sub_f32` + exact `f64` iterative refinement) and emulated double-float complex ZGEMM
 //!   (`cgemm_df_mul`) via `rusteda-compute::metal` with zero `unsafe` code.
 
-use faer::complex_native::c64;
-use faer::prelude::SpSolver;
-use faer::{Mat, Parallelism};
+use faer::c64;
+use faer::prelude::Solve;
+use faer::{Mat, Par};
 use num_complex::Complex64;
 use rayon::prelude::*;
 
@@ -54,7 +54,7 @@ impl FactoredComplexCpu {
         Self { n, lu }
     }
 
-    /// Factors row-major dense matrix `a_row_major` (`n x n`) deterministically (`Parallelism::None`).
+    /// Factors row-major dense matrix `a_row_major` (`n x n`) deterministically (`Par::Seq`).
     pub fn factor(a_row_major: &[Complex64], n: usize) -> Result<Self> {
         if a_row_major.len() != n * n {
             return Err(SolverError::Coded {
@@ -72,10 +72,10 @@ impl FactoredComplexCpu {
             let row_off = r * n;
             for c in 0..n {
                 let v = a_row_major[row_off + c];
-                a.write(r, c, c64::new(v.re, v.im));
+                a[(r, c)] = c64::new(v.re, v.im);
             }
         }
-        faer::set_global_parallelism(Parallelism::None);
+        faer::set_global_parallelism(Par::Seq);
         #[cfg(test)]
         TEST_LU_COUNT.update(|n| n + 1);
         let lu = a.partial_piv_lu();
@@ -97,16 +97,16 @@ impl FactoredComplexCpu {
                 });
             }
             for (r, &v) in col.iter().enumerate() {
-                b.write(r, col_idx, c64::new(v.re, v.im));
+                b[(r, col_idx)] = c64::new(v.re, v.im);
             }
         }
-        faer::set_global_parallelism(Parallelism::None);
+        faer::set_global_parallelism(Par::Seq);
         let x = self.lu.solve(&b);
         let mut solutions = Vec::with_capacity(nrhs);
         for col_idx in 0..nrhs {
             let mut sol = Vec::with_capacity(self.n);
             for r in 0..self.n {
-                let v = x.read(r, col_idx);
+                let v = x[(r, col_idx)];
                 if !v.re.is_finite() || !v.im.is_finite() {
                     return Err(SolverError::Coded {
                         code: "EMS_LINALG_SINGULAR",
@@ -129,11 +129,11 @@ impl FactoredComplexCpu {
         }
         let mut b = Mat::<c64>::zeros(self.n, 1);
         for (r, &v) in rhs.iter().enumerate() {
-            b.write(r, 0, c64::new(v.re, v.im));
+            b[(r, 0)] = c64::new(v.re, v.im);
         }
         let x = self.lu.solve(&b);
         for (r, dst) in out.iter_mut().enumerate() {
-            let v = x.read(r, 0);
+            let v = x[(r, 0)];
             *dst = if v.re.is_finite() && v.im.is_finite() {
                 Complex64::new(v.re, v.im)
             } else {
@@ -174,7 +174,7 @@ pub fn solve_complex_cpu(
         let row_off = r * n;
         for c in 0..n {
             let v = a_row_major[row_off + c];
-            a.write(r, c, c64::new(v.re, v.im));
+            a[(r, c)] = c64::new(v.re, v.im);
         }
     }
     let mut b = Mat::<c64>::zeros(n, nrhs);
@@ -186,13 +186,13 @@ pub fn solve_complex_cpu(
             });
         }
         for (r, &v) in col.iter().enumerate() {
-            b.write(r, col_idx, c64::new(v.re, v.im));
+            b[(r, col_idx)] = c64::new(v.re, v.im);
         }
     }
 
     // Force deterministic single-thread faer kernels inside a frequency solve so outer
     // Rayon frequency parallelism is bit-exact (`1T == 4T == 12T`).
-    faer::set_global_parallelism(Parallelism::None);
+    faer::set_global_parallelism(Par::Seq);
     #[cfg(test)]
     TEST_LU_COUNT.update(|n| n + 1);
     let lu = a.partial_piv_lu();
@@ -202,7 +202,7 @@ pub fn solve_complex_cpu(
     for col_idx in 0..nrhs {
         let mut sol = Vec::with_capacity(n);
         for r in 0..n {
-            let v = x.read(r, col_idx);
+            let v = x[(r, col_idx)];
             if !v.re.is_finite() || !v.im.is_finite() {
                 return Err(SolverError::Coded {
                     code: "EMS_LINALG_SINGULAR",

@@ -2175,24 +2175,24 @@ pub(crate) fn assemble_cell_p_matrix_ex<'a>(
             //   P_cell -= P_d0^T * X   (exact, bit-deterministic 1T == 4T == 12T, ~20x faster!)
             let p_d0_t = faer::Mat::from_fn(nc, nd, |i, a| {
                 let v = rhs_cols[i][a];
-                faer::complex_native::c64::new(v.re, v.im)
+                faer::c64::new(v.re, v.im)
             });
             let x_mat = faer::Mat::from_fn(nd, nc, |a, j| {
                 let v = solved.solutions[j][a];
-                faer::complex_native::c64::new(v.re, v.im)
+                faer::c64::new(v.re, v.im)
             });
-            let mut schur_mat = faer::Mat::<faer::complex_native::c64>::zeros(nc, nc);
+            let mut schur_mat = faer::Mat::<faer::c64>::zeros(nc, nc);
             faer::linalg::matmul::matmul(
                 schur_mat.as_mut(),
+                faer::Accum::Replace,
                 p_d0_t.as_ref(),
                 x_mat.as_ref(),
-                None,
-                faer::complex_native::c64::new(1.0, 0.0),
-                faer::Parallelism::None,
+                faer::c64::new(1.0, 0.0),
+                faer::Par::Seq,
             );
             for i in 0..nc {
                 for j in i..nc {
-                    let s = schur_mat.read(i, j);
+                    let s = schur_mat[(i, j)];
                     let dot = Complex64::new(s.re, s.im);
                     p_cell[i * nc + j] -= dot;
                     if i != j {

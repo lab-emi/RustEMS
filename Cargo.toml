@@ -28,7 +28,7 @@ rustems-solver = { path = "crates/rustems-solver" }
 rusteda-compute = { git = "https://github.com/lab-emi/RustEDA-Common.git", rev = "66f2a72f422b8f8d5ed8f8e33e73bf9a2988b77e", features = ["metal"] }
 bytemuck = { version = "1.25", features = ["derive"] }
 clap = { version = "4.6", features = ["derive", "env"] }
-faer = "0.20"
+faer = { version = "0.23.2", default-features = false, features = ["std", "rayon", "sparse-linalg"] }
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 num-complex = "0.4"
 rayon = "1.12"

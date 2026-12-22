@@ -9,7 +9,7 @@
 //! preserving exact reciprocity and monitoring passivity across the entire reconstructed band.
 
 use faer::Mat;
-use faer::complex_native::c64;
+use faer::c64;
 use num_complex::Complex64;
 use rayon::prelude::*;
 use rustems_network::{CMat, NetworkData};
@@ -509,18 +509,20 @@ fn compute_aaa_weights(
                 } else {
                     Complex64::new(0.0, 0.0)
                 };
-                loewner.write(row, col, c64::new(val.re, val.im));
+                loewner[(row, col)] = c64::new(val.re, val.im);
             }
             row += 1;
         }
     }
 
-    let svd = loewner.thin_svd();
-    let v = svd.v();
+    let Ok(svd) = loewner.thin_svd() else {
+        return vec![Complex64::new(1.0, 0.0); n_sup];
+    };
+    let v = svd.V();
     let last_col = v.ncols().saturating_sub(1);
     let mut w = Vec::with_capacity(n_sup);
     for col in 0..n_sup {
-        let vc = v.read(col, last_col);
+        let vc = v[(col, last_col)];
         w.push(Complex64::new(vc.re, vc.im));
     }
     // Guard against degenerate weights (fallback to standard Chebyshev barycentric weights).
@@ -593,14 +595,14 @@ fn cmat_max_singular_value(s: &CMat) -> f64 {
     for r in 0..n {
         for c in 0..n {
             let v = s.get(r, c);
-            m.write(r, c, c64::new(v.re, v.im));
+            m[(r, c)] = c64::new(v.re, v.im);
         }
     }
-    let svd = m.thin_svd();
-    let sval = svd.s_diagonal();
-    (0..n)
-        .map(|i| sval.read(i).re.abs())
-        .fold(0.0_f64, f64::max)
+    let Ok(svd) = m.thin_svd() else {
+        return f64::INFINITY;
+    };
+    let sval = svd.S().column_vector();
+    (0..n).map(|i| sval[i].re.abs()).fold(0.0_f64, f64::max)
 }
 
 #[cfg(test)]

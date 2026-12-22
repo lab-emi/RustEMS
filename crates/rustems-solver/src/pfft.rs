@@ -12,11 +12,11 @@
 
 use std::f64::consts::PI;
 
-use faer::complex_native::c64;
-use faer::prelude::{SpSolver, SpSolverLstsq};
+use faer::c64;
+use faer::prelude::{Solve, SolveLstsq};
 use faer::sparse::SparseColMat;
 use faer::sparse::linalg::solvers::Lu as FaerSparseLu;
-use faer::{Mat, Parallelism};
+use faer::{Mat, Par};
 use num_complex::{Complex32, Complex64};
 use rayon::prelude::*;
 
@@ -2912,16 +2912,16 @@ impl BlockSpaiPrecond {
                     let gi = i_set[r];
                     for c in 0..k {
                         let v = eval_entry(gi, j_set[c]);
-                        a_mat.write(r, c, c64::new(v.re, v.im));
+                        a_mat[(r, c)] = c64::new(v.re, v.im);
                     }
                 }
                 let mut e_mat = Mat::<c64>::zeros(m, g);
                 // Because `i_set[0..g] == j_set[0..g] == b_nodes[0..g]`, `e_mat` is exact identity on top!
                 for col in 0..g {
-                    e_mat.write(col, col, c64::new(1.0, 0.0));
+                    e_mat[(col, col)] = c64::new(1.0, 0.0);
                 }
 
-                faer::set_global_parallelism(Parallelism::None);
+                faer::set_global_parallelism(Par::Seq);
                 let qr = a_mat.qr();
                 let x_mat = qr.solve_lstsq(&e_mat);
 
@@ -2930,7 +2930,7 @@ impl BlockSpaiPrecond {
                     let mut cv = Vec::with_capacity(k);
                     let mut ok = true;
                     for r in 0..k {
-                        let v = x_mat.read(r, col);
+                        let v = x_mat[(r, col)];
                         if !v.re.is_finite() || !v.im.is_finite() {
                             ok = false;
                             break;
@@ -3066,11 +3066,11 @@ impl SparseDirectLu {
             });
         }
         let cap: usize = rows.iter().map(Vec::len).sum();
-        let mut triplets: Vec<(usize, usize, c64)> = Vec::with_capacity(cap);
+        let mut triplets = Vec::with_capacity(cap);
         for (r, row) in rows.iter().enumerate() {
             for &(c, v) in row {
                 if v.re != 0.0 || v.im != 0.0 {
-                    triplets.push((r, c, c64::new(v.re, v.im)));
+                    triplets.push(faer::sparse::Triplet::new(r, c, v));
                 }
             }
         }
@@ -3083,7 +3083,7 @@ impl SparseDirectLu {
             })?;
         let nnz = mat.compute_nnz();
         // Force deterministic single-thread faer kernels so outer Rayon parallelism is bit-exact!
-        faer::set_global_parallelism(Parallelism::None);
+        faer::set_global_parallelism(Par::Seq);
         let lu = mat.sp_lu().map_err(|e| SolverError::Coded {
             code: "EMS_PFFT_KPHI_LU",
             message: format!("exact sparse LU of K_phi failed: {e:?}"),
@@ -3107,12 +3107,12 @@ impl SparseDirectLu {
         };
         let mut rhs = Mat::<c64>::zeros(n, 1);
         for (r, &v) in b.iter().enumerate() {
-            rhs.write(r, 0, c64::new(v.re, v.im));
+            rhs[(r, 0)] = c64::new(v.re, v.im);
         }
         let sol = lu.solve(&rhs);
         let mut out = Vec::with_capacity(n);
         for r in 0..n {
-            let v = sol.read(r, 0);
+            let v = sol[(r, 0)];
             out.push(if v.re.is_finite() && v.im.is_finite() {
                 Complex64::new(v.re, v.im)
             } else {

@@ -13,8 +13,8 @@
 use std::f64::consts::PI;
 
 use faer::Mat;
-use faer::complex_native::c64;
-use faer::prelude::SpSolverLstsq;
+use faer::c64;
+use faer::prelude::SolveLstsq;
 use num_complex::Complex64;
 use rustems_stack::{BoundaryKind, C0, EPS0, MU0, NM_TO_M, Stackup, TWO_PI};
 
@@ -2726,36 +2726,40 @@ fn gpof_fit(y: &[Complex64], dt: f64, max_poles: usize) -> Vec<(Complex64, Compl
     for r in 0..rows {
         for c in 0..=l {
             let v = y[r + c] / y_max;
-            hankel.write(r, c, c64::new(v.re, v.im));
+            hankel[(r, c)] = c64::new(v.re, v.im);
         }
     }
-    let svd = hankel.thin_svd();
-    let s_diag = svd.s_diagonal();
-    let s0 = s_diag.read(0).re.abs();
+    let Ok(svd) = hankel.thin_svd() else {
+        return Vec::new();
+    };
+    let s_diag = svd.S().column_vector();
+    let s0 = s_diag[0].re.abs();
     if s0 < 1.0e-14 {
         return Vec::new();
     }
     let mut rank = 0usize;
     for i in 0..s_diag.nrows().min(max_poles) {
-        if s_diag.read(i).re.abs() > 1.0e-5 * s0 {
+        if s_diag[i].re.abs() > 1.0e-5 * s0 {
             rank += 1;
         }
     }
     if rank == 0 {
         return Vec::new();
     }
-    let v_mat = svd.v(); // (l+1) x min(rows, l+1)
+    let v_mat = svd.V(); // (l+1) x min(rows, l+1)
     // V1 = V[0..l, 0..rank], V2 = V[1..l+1, 0..rank] -> solve V1 * Z = V2 via LS
     let mut v1 = Mat::<c64>::zeros(l, rank);
     let mut v2 = Mat::<c64>::zeros(l, rank);
     for r in 0..l {
         for c in 0..rank {
-            v1.write(r, c, v_mat.read(r, c));
-            v2.write(r, c, v_mat.read(r + 1, c));
+            v1[(r, c)] = v_mat[(r, c)];
+            v2[(r, c)] = v_mat[(r + 1, c)];
         }
     }
     let z_op = v1.qr().solve_lstsq(&v2);
-    let z_eigs = z_op.eigenvalues::<c64>();
+    let Ok(z_eigs) = z_op.eigenvalues() else {
+        return Vec::new();
+    };
     let mut s_poles = Vec::with_capacity(rank);
     for ev in z_eigs {
         let z = Complex64::new(ev.re, ev.im);
@@ -2775,16 +2779,16 @@ fn gpof_fit(y: &[Complex64], dt: f64, max_poles: usize) -> Vec<(Complex64, Compl
     let mut rhs = Mat::<c64>::zeros(n, 1);
     for k in 0..n {
         let t = (k as f64) * dt;
-        rhs.write(k, 0, c64::new(y[k].re, y[k].im));
+        rhs[(k, 0)] = c64::new(y[k].re, y[k].im);
         for col in 0..m {
             let e = (s_poles[col] * t).exp();
-            vand.write(k, col, c64::new(e.re, e.im));
+            vand[(k, col)] = c64::new(e.re, e.im);
         }
     }
     let coeffs = vand.qr().solve_lstsq(&rhs);
     let mut out = Vec::with_capacity(m);
     for col in 0..m {
-        let c = coeffs.read(col, 0);
+        let c = coeffs[(col, 0)];
         if c.re.is_finite() && c.im.is_finite() {
             out.push((Complex64::new(c.re, c.im), s_poles[col]));
         }
