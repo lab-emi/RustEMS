@@ -355,6 +355,32 @@ fn scattering_change(s: &CMat, dz: &CMat, z0: &[f64]) -> Result<CMat> {
     Err(unconverged())
 }
 
+/// Sum of the responses to `pairs`, which each move some of one parameter's shapes.
+pub(super) fn gradient(
+    pairs: &[Pair],
+    scene: &Scene,
+    m: &PeecModel,
+    st: &ForwardFreqState,
+    lo: f64,
+    hi: f64,
+) -> Result<(CMat, CMat)> {
+    let np = m.ports.len();
+    let mut total = (CMat::zeros(np), CMat::zeros(np));
+    for pair in pairs {
+        let (dz, ds) = pair.gradient(scene, m, st, lo, hi)?;
+        for (sum, d) in total
+            .0
+            .data
+            .iter_mut()
+            .zip(dz.data)
+            .chain(total.1.data.iter_mut().zip(ds.data))
+        {
+            *sum += d;
+        }
+    }
+    Ok(total)
+}
+
 impl Pair {
     pub(super) fn new(plus: PeecModel, minus: PeecModel, h: f64) -> Self {
         Self {
@@ -364,7 +390,7 @@ impl Pair {
         }
     }
 
-    pub(super) fn gradient(
+    fn gradient(
         &self,
         scene: &Scene,
         m: &PeecModel,

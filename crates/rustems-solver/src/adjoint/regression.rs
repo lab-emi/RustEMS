@@ -29,6 +29,17 @@ fn widened(s: &Scene, edge_nm: i64) -> Scene {
     changed
 }
 
+fn single_pair(
+    scene: &Scene,
+    cfg: &SolveConfig,
+    model: &PeecModel,
+    kind: &AdjointParamKind,
+) -> PerturbedPair {
+    let mut pairs = remesh::build_pairs(scene, cfg, model, kind).unwrap();
+    assert_eq!(pairs.len(), 1);
+    pairs.remove(0)
+}
+
 fn assert_fd(
     out: &AdjointSolveOutput,
     k: usize,
@@ -69,7 +80,7 @@ fn peec_width_rebuilds_stitched_panels_and_mitered_volume_filaments() {
     let plus = widened(&scene, 2);
     let minus = widened(&scene, -2);
     let reference = build_peec_model(&plus, &cfg).unwrap();
-    let (_, _, p, _, h) = remesh::build_pair(&scene, &cfg, &nominal, &kind).unwrap();
+    let (_, _, p, _, h) = single_pair(&scene, &cfg, &nominal, &kind);
     assert_eq!(h, 4e-9);
     assert_eq!(p.nodes, reference.nodes);
     assert_eq!(p.branches, reference.branches);
@@ -104,6 +115,105 @@ fn peec_width_rebuilds_stitched_panels_and_mitered_volume_filaments() {
     assert_fd(&out, 0, &cfg, &plus, &minus, h);
 }
 
+/// Moves each long edge of shape 1, a 45-degree bar, by `(edge_nm, -edge_nm)` outwards.
+fn widened_diagonal(s: &Scene, edge_nm: i64) -> Scene {
+    let mut changed = s.clone();
+    let bar = &mut changed.conductors[0];
+    assert_eq!(bar.id, 1);
+    let mid = bar.polygon.outer.iter().map(|p| p.x - p.y).sum::<i64>() / 4;
+    for p in &mut bar.polygon.outer {
+        let push = if p.x - p.y > mid { edge_nm } else { -edge_nm };
+        p.x += push;
+        p.y -= push;
+    }
+    changed
+}
+
+#[test]
+fn width_of_axis_aligned_and_diagonal_bars_is_one_parameter() {
+    let (scene, cfg) = loop_scene();
+    let width = |name: &str, shape_ids: Vec<u32>| AdjointParam {
+        name: name.into(),
+        kind: AdjointParamKind::ShapeWidth {
+            shape_ids,
+            axis: WidthAxis::Transverse,
+        },
+    };
+    let params = [
+        width("both", vec![1, 2]),
+        width("diagonal", vec![1]),
+        width("vertical", vec![2]),
+    ];
+    let out = solve_with_adjoint(&scene, &cfg, &params, DeviceChoice::Cpu).unwrap();
+    for entry in verify_adjoint_vs_fd(&scene, &cfg, &params, &out, 1e-8).unwrap() {
+        assert!(entry.passed, "{entry:?}");
+    }
+    let solve = |s: &Scene| {
+        solve_with_adjoint(s, &cfg, &[], DeviceChoice::Cpu)
+            .unwrap()
+            .network
+    };
+    let difference = |plus: &Scene, minus: &Scene, h: f64| {
+        let (a, b) = (solve(plus), solve(minus));
+        a.s_matrices
+            .iter()
+            .zip(&b.s_matrices)
+            .map(|(a, b)| {
+                let entries = a.data.iter().zip(&b.data);
+                entries.map(|(a, b)| (a - b) / (2. * h)).collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    // Independently edited polygons, each with the width change its own vertices make.
+    let vertical = difference(&widened(&scene, 2), &widened(&scene, -2), 4e-9);
+    let diagonal = difference(
+        &widened_diagonal(&scene, 2),
+        &widened_diagonal(&scene, -2),
+        4e-9 * 2f64.sqrt(),
+    );
+    // Both bars at once: 17 nm per edge, and 12 sqrt(2) = 16.97 nm per diagonal edge. Such a
+    // step crosses near-field quadrature boundaries, so it agrees to about 1.3 %.
+    let together = difference(
+        &widened_diagonal(&widened(&scene, 17), 12),
+        &widened_diagonal(&widened(&scene, -17), -12),
+        34e-9,
+    );
+    for (fi, grad) in out.gradients[0].per_freq.iter().enumerate() {
+        for (i, entry) in grad.ds_dp.iter().enumerate() {
+            let adj = Complex64::new(entry.re, entry.im);
+            let separate = vertical[fi][i] + diagonal[fi][i];
+            let relative = |fd: Complex64| (fd - adj).norm() / fd.norm();
+            assert!(relative(separate) < 1e-8, "{i}: {adj} and {separate}");
+            let joint = together[fi][i];
+            assert!(relative(joint) < 0.02, "{i}: {adj} and {joint}");
+            // One shared 4 nm step would count the diagonal bar 1 / sqrt(2) times.
+            let shared = vertical[fi][i] + diagonal[fi][i] / 2f64.sqrt();
+            assert!(relative(shared) > 0.05, "{i}: {adj} and {shared}");
+        }
+    }
+}
+
+#[test]
+fn diagonal_and_axis_aligned_width_steps_get_separate_pairs() {
+    let (scene, cfg) = loop_scene();
+    let model = build_peec_model(&scene, &cfg).unwrap();
+    let kind = AdjointParamKind::ShapeWidth {
+        shape_ids: (1..=9).collect(),
+        axis: WidthAxis::Transverse,
+    };
+    let pairs = remesh::build_pairs(&scene, &cfg, &model, &kind).unwrap();
+    let steps: Vec<f64> = pairs.iter().map(|pair| pair.4).collect();
+    assert_eq!(steps, [4e-9 * 2f64.sqrt(), 4e-9]);
+    for (si, shape) in scene.conductors.iter().enumerate() {
+        let moved: Vec<bool> = pairs
+            .iter()
+            .map(|pair| pair.0.conductors[si] != *shape)
+            .collect();
+        let diagonal = matches!(shape.id, 1 | 3 | 5 | 7);
+        assert_eq!(moved, [diagonal, !diagonal], "shape {}", shape.id);
+    }
+}
+
 #[test]
 fn scene_pair_matches_two_remeshed_forwards_and_rejects_bad_inputs() {
     let (scene, cfg) = loop_scene();
@@ -130,7 +240,7 @@ fn scene_pair_matches_two_remeshed_forwards_and_rejects_bad_inputs() {
     let model = build_peec_model(&scene, &cfg).unwrap();
     for invalid in [0., -h, f64::INFINITY, f64::NAN] {
         assert_eq!(
-            remesh::build_pair(&scene, &cfg, &model, &param(invalid).kind)
+            remesh::build_pairs(&scene, &cfg, &model, &param(invalid).kind)
                 .unwrap_err()
                 .code(),
             "EMS_ADJOINT_PARAM"
@@ -205,7 +315,7 @@ fn peec_scene_pairs_reuse_nominal_surface_node_and_branch_lu() {
 fn peec_diagonal_width_shift_and_radial_scale_move_polygon_vertices() {
     let (scene, cfg) = loop_scene();
     let model = build_peec_model(&scene, &cfg).unwrap();
-    let pair = |kind| remesh::build_pair(&scene, &cfg, &model, &kind).unwrap();
+    let pair = |kind| single_pair(&scene, &cfg, &model, &kind);
     let (p, m, _, _, h) = pair(AdjointParamKind::ShapeWidth {
         shape_ids: vec![1],
         axis: WidthAxis::Transverse,

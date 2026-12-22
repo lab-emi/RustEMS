@@ -2,21 +2,21 @@
 """Phase 3 verification: Tier-2 Full-Wave MPIE/MoM + AFS parity vs black-box AWS Palace Order 2."""
 from __future__ import annotations
 
+import argparse
 import cmath
 import json
 import math
 from pathlib import Path
 import subprocess
-import sys
 import time
 
-ROOT = Path(__file__).resolve().parents[3]
-MOD = ROOT / "modules/RustEMS"
-BIN = ROOT / ".work/target/RustEMS/release/rustems"
-REF_DIR = ROOT / ".work/rustems-referee"
-OUT_DIR = ROOT / ".work/tmp/phase3"
-sys.path.insert(0, str(MOD / "benchmarks"))
-import verify_phase2 as vp  # noqa: E402
+import harness as h
+import verify_phase2 as vp
+
+MOD = h.MOD
+BIN = vp.BIN
+REFEREE = h.Stored("referee")
+OUT_DIR = h.WORK / "tmp/phase3"
 
 
 def run_fw(src: Path, out_snp: Path, f0: float, f1: float, pts: int,
@@ -70,22 +70,21 @@ def compare_case(name: str, sc: Path, ref_snp: Path, n_ports: int, f0: float, f1
 
 
 def main() -> int:
+    argparse.ArgumentParser(description=__doc__).parse_args()
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     cases = [
         ("microstrip_50ohm_ro4350b", MOD / "fixtures/analytical/microstrip_50ohm_ro4350b.scene.json",
-         REF_DIR / "microstrip_50ohm_ro4350b.palace.s2p", 2, 1.0, 40.0, 9),
+         2, 1.0, 40.0, 9),
         ("gcpw_50ohm_ro4350b", MOD / "fixtures/analytical/gcpw_50ohm_ro4350b.scene.json",
-         REF_DIR / "gcpw_50ohm_ro4350b.palace.s2p", 2, 1.0, 40.0, 9),
+         2, 1.0, 40.0, 9),
         ("via_cylindrical_ro4350b", MOD / "fixtures/analytical/via_cylindrical_ro4350b.scene.json",
-         REF_DIR / "via_cylindrical_ro4350b.palace.s2p", 2, 1.0, 40.0, 9),
-        ("ihp_ind_1turn_oct", REF_DIR / "ihp_ind_1turn_oct.scene.json",
-         REF_DIR / "ihp_ind_1turn_oct.palace.s2p", 2, 1.0, 40.0, 7),
-        ("ihp_cpw_50ohm_tm2", REF_DIR / "ihp_cpw_50ohm_tm2.scene.json",
-         REF_DIR / "ihp_cpw_50ohm_tm2.palace.s2p", 2, 1.0, 110.0, 9),
+         2, 1.0, 40.0, 9),
+        ("ihp_ind_1turn_oct", REFEREE.scene("ihp_ind_1turn_oct", OUT_DIR), 2, 1.0, 40.0, 7),
+        ("ihp_cpw_50ohm_tm2", REFEREE.scene("ihp_cpw_50ohm_tm2", OUT_DIR), 2, 1.0, 110.0, 9),
     ]
-    for name, sc, ref, np_, f0, f1, pts in cases:
-        if sc.is_file() and ref.is_file():
-            compare_case(name, sc, ref, np_, f0, f1, pts)
+    for name, sc, np_, f0, f1, pts in cases:
+        ref = REFEREE.need(f"{name}.palace.s{np_}p")
+        compare_case(name, sc or REFEREE.need(f"{name}.scene.json"), ref, np_, f0, f1, pts)
 
     # Also test broadband 201-pt AFS speed & accuracy on microstrip_50ohm_ro4350b
     out_afs = OUT_DIR / "microstrip_afs_201.s2p"

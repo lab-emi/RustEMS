@@ -29,6 +29,8 @@ Key options: `--tier <auto|peec|full-wave>`, `--linear-mode <auto|dense-lu|itera
 
 With `--out-spice`, the solver runs an additional low-frequency sample at the smaller of 1 MHz and the sweep start (at least 1 Hz), using the RF mesh sizing and solver tier. It projects the real scattering matrix onto the DC current paths allowed by the mesh. The JSON `dc_s` is this real row-major target. `vector_fit` reports the realized order, error and passivity. `actual_freq_solves` counts the RF sweep separately.
 
+The PEEC tier meshes a trace of constant width as straight arms. If its mesh would leave a conductor open where the drawn metal is continuous, it stops with `EMS_PEEC_DISCONNECTED` and names the conductor. This happens where a merged polygon branches or where two traces cross. Draw such metal as straight arms that each end on the metal they join, or use `--tier full-wave` if the scene has no bondwires. `--tier auto` makes that switch by itself.
+
 ### `rustems adjoint <INPUT> --params <PARAMS>`
 Compute reciprocal sensitivities (`dS/dp`, `dZ/dp`, `dL/dp`, `dR/dp`, `dQ/dp`, `dSRF/dp`, `dZ0/dp`, `dLoss/dp`) for thick-metal PEEC or conformal RWG-MPIE. Use `--out-touchstone` for the nominal forward response and `--verify-fd --fd-tol 1e-5` for an independent central finite-difference check.
 
@@ -70,9 +72,11 @@ The solver meshes each scene with the same configuration. It checks node and bra
 
 Built-in polygon variations keep the scene ports fixed and use these symmetric steps.
 
-- `shape_width` scales the polygon about its projected midpoint. The default `transverse` axis follows the quad's short edge. Use `x` or `y` for a global axis. Each edge moves 2 nm along its dominant coordinate. The width step is 4 nm for an axis-aligned bar and 4√2 nm for a 45° bar. Multiple shapes share the smallest selected step, with vertex displacements rounded to the grid.
+- `shape_width` scales the polygon about its projected midpoint. The default `transverse` axis follows the quad's short edge. Use `x` or `y` for a global axis. Each edge moves 2 nm along its dominant coordinate. The width step is 4 nm for an axis-aligned bar and 4√2 nm for a 45° bar. When the selected shapes need different steps, each step gets its own central difference, and the reported gradient is their sum. So it is the derivative with respect to one width that all the shapes share.
 - `shape_shift` moves the selected polygons along `dir_xy`. The largest component is 4 nm and the step is the length of the rounded displacement in meters.
 - `radial_scale` uses fractional steps of ±0.001 around `center_xy_m`. Both coordinates of every selected vertex scale, including widths. For a specific fabrication grid, different step size or coupled shape changes, use `scene_pair`.
+
+With `--tier full-wave`, `shape_width` has the same meaning, at any angle of the bar. The port stays fixed there too, including the feed line that the solver adds behind a wave port. So a wider trace that ends at a wave port meets a narrower feed line, and the gradient contains that step. It is not the gradient of a line whose port widens with it. On a 4 mm, 50 Ω microstrip line the two differ by 7 % in `dS11/dW` at 5 GHz and by 41 % at 25 GHz. If your ports follow the trace width, solve two layouts and take their difference instead.
 
 PEEC contracts changes in branch impedance and panel potential against the nominal reciprocal fields. It corrects the finite-step response by back-substitution with the nominal CPU LU factors. These parameters add no factorizations. A correction that fails to converge within 32 terms returns `EMS_ADJOINT_STEP`. Reduce the perturbation in that case. The optional `--verify-fd` check performs two additional full forward solves per parameter and frequency.
 

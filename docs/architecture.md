@@ -45,6 +45,6 @@ flowchart LR
 ## Core Engineering Invariants
 
 1. **Deterministic Exact Integer Geometry**: All 2D/3D layout coordinates are ingested and stored on an exact `i64` nanometer (`1 nm` DBU) grid (`rustems-geom`) prior to conversion to SI meters (`f64`) at assembly time.
-2. **Bit-Exact CPU Parallelism & Verified Metal Parity**: `1T == 4T == 12T == cpu` produce bit-identical Touchstone `.sNp` and JSON SHA-256 hashes across PEEC, dense RWG-MPIE, and stratified 2D `pFFT`. Apple M6 Metal GPU batched complex LU (`N ≥ 1,500`, `batch = 8`) matches 12T CPU `faer` to `3.40e-14` while reporting honest `gpu_used` and `gpu_kernel_attribution` metadata in every `rusteda.v1` JSON envelope.
+2. **Bit-Exact CPU Parallelism & Verified Metal Parity**: `1T == 4T == 12T == cpu` produce bit-identical Touchstone `.sNp` and JSON SHA-256 hashes across PEEC, dense RWG-MPIE, and stratified 2D `pFFT`. Apple M6 Metal GPU batched complex LU (`N ≥ 1,500`, `batch = 8`) matches `8T` CPU `faer` to `3.40e-14` while reporting honest `gpu_used` and `gpu_kernel_attribution` metadata in every `rusteda.v1` JSON envelope.
 3. **Hard Physical Verification**: Every `solve`, `cascade`, and `fit` output is verified against Reciprocity (`||S - S^T||_inf < 1e-6`), Passivity (`sigma_max(S) <= 1 + 1e-7`, plus algebraic Hamiltonian `imag_eig_count == 0` for Vector Fitting), and Broadband Hilbert Causality.
 4. **Zero-Safety-Escape Pure Rust**: Every crate in `modules/RustEMS` enforces `#![deny(unsafe_code)]` with zero external runtime C++/Python binaries required.

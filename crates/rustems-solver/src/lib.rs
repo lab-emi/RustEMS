@@ -22,6 +22,8 @@ pub mod pfft;
 pub mod rwg_adjoint;
 pub mod rwg_mpie;
 pub(crate) mod rwg_pfft;
+#[cfg(test)]
+mod test_boards;
 
 pub use adjoint::{
     AdjointParam, AdjointParamKind, AdjointParamSpec, AdjointSolveOutput, ComplexPair,
@@ -80,8 +82,8 @@ pub struct UnifiedSolveOutput {
 }
 
 /// Top-level solver dispatcher selecting Tier-1 PEEC or Tier-2 Full-Wave MPIE/MoM according to
-/// `cfg.tier` (when `Auto`, uses PEEC when electrically small $L_{\max} < \lambda_{\min}/20$,
-/// Full-Wave MPIE otherwise).
+/// `cfg.tier` (when `Auto`, uses PEEC when electrically small $L_{\max} < \lambda_{\min}/20$ and
+/// its mesh joins all drawn metal, Full-Wave MPIE otherwise).
 pub fn solve_scene(
     scene: &Scene,
     cfg: &SolveConfig,
@@ -112,7 +114,15 @@ pub fn solve_scene(
 
     match resolved_tier {
         SolverTier::Peec => {
-            let out = solve_peec(scene, cfg, device_choice)?;
+            let out = match solve_peec(scene, cfg, device_choice) {
+                // The full-wave mesh follows any outline.
+                Err(e) if cfg.tier == SolverTier::Auto && e.code() == "EMS_PEEC_DISCONNECTED" => {
+                    let mut full_wave = cfg.clone();
+                    full_wave.tier = SolverTier::FullWave;
+                    return solve_scene(scene, &full_wave, device_choice);
+                }
+                out => out?,
+            };
             let n_eval = out.network.frequencies_hz.len();
             Ok(UnifiedSolveOutput {
                 network: out.network,

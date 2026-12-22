@@ -269,6 +269,113 @@ impl Polygon2Nm {
         }
         true
     }
+
+    /// Whether two polygons share an area or a stretch of boundary, so that current can pass
+    /// between them. Touching in single points does not count.
+    #[must_use]
+    pub fn joins(&self, other: &Self) -> bool {
+        // Doubled coordinates keep the midpoints of edges on the grid.
+        let double = |polygon: &Self| {
+            let ring = |r: &Vec<Point2Nm>| -> Vec<Point2Nm> {
+                r.iter().map(|p| Point2Nm::new(2 * p.x, 2 * p.y)).collect()
+            };
+            Self {
+                outer: ring(&polygon.outer),
+                holes: polygon.holes.iter().map(ring).collect(),
+            }
+        };
+        let edges = |polygon: &Self| -> Vec<(Point2Nm, Point2Nm)> {
+            std::iter::once(&polygon.outer)
+                .chain(&polygon.holes)
+                .flat_map(|r| (0..r.len()).map(move |i| (r[i], r[(i + 1) % r.len()])))
+                .collect()
+        };
+        let (a, b) = (double(self), double(other));
+        let (edges_a, edges_b) = (edges(&a), edges(&b));
+        let meet = edges_a.iter().any(|&(a0, a1)| {
+            edges_b.iter().any(|&(b0, b1)| {
+                let sides = [
+                    turn(b0, b1, a0),
+                    turn(b0, b1, a1),
+                    turn(a0, a1, b0),
+                    turn(a0, a1, b1),
+                ];
+                if sides == [0; 4] {
+                    let along = |p: Point2Nm| (p.x, p.y);
+                    let start = along(a0).min(along(a1)).max(along(b0).min(along(b1)));
+                    let end = along(a0).max(along(a1)).min(along(b0).max(along(b1)));
+                    return start < end;
+                }
+                sides[0] * sides[1] < 0 && sides[2] * sides[3] < 0
+            })
+        });
+        let reaches_into = |edges: &[(Point2Nm, Point2Nm)],
+                            polygon: &Self,
+                            outline: &[(Point2Nm, Point2Nm)]| {
+            edges
+                .iter()
+                .flat_map(|&(p, q)| [p, Point2Nm::new((p.x + q.x) / 2, (p.y + q.y) / 2)])
+                .any(|p| {
+                    polygon.contains_point(p) && !outline.iter().any(|&(u, v)| on_segment(p, u, v))
+                })
+        };
+        meet || reaches_into(&edges_a, &b, &edges_b) || reaches_into(&edges_b, &a, &edges_a)
+    }
+}
+
+/// Side of the line `a -> b` on which `c` lies: 1 left, -1 right, 0 on the line.
+fn turn(a: Point2Nm, b: Point2Nm, c: Point2Nm) -> i32 {
+    let cross = i128::from(b.x - a.x) * i128::from(c.y - a.y)
+        - i128::from(b.y - a.y) * i128::from(c.x - a.x);
+    cross.signum() as i32
+}
+
+fn on_segment(p: Point2Nm, a: Point2Nm, b: Point2Nm) -> bool {
+    turn(a, b, p) == 0
+        && p.x >= a.x.min(b.x)
+        && p.x <= a.x.max(b.x)
+        && p.y >= a.y.min(b.y)
+        && p.y <= a.y.max(b.y)
+}
+
+/// Whether the straight line between two points stays inside a ring or on its boundary.
+#[must_use]
+pub fn ring_contains_segment(ring: &[Point2Nm], a: Point2Nm, b: Point2Nm) -> bool {
+    let (dx, dy) = ((b.x - a.x) as f64, (b.y - a.y) as f64);
+    let len2 = dx * dx + dy * dy;
+    if len2 <= 0.0 {
+        return ring_contains_point(ring, a);
+    }
+    // The line can only leave the ring where it meets an edge, so one point of each stretch
+    // between two such places decides. `t` runs from 0 at `a` to 1 at `b`.
+    let t = |x: f64, y: f64| ((x - a.x as f64) * dx + (y - a.y as f64) * dy) / len2;
+    let mut stops = vec![0.0, 1.0];
+    for i in 0..ring.len() {
+        let (p, q) = (ring[i], ring[(i + 1) % ring.len()]);
+        let off = |c: Point2Nm| (c.y - a.y) as f64 * dx - (c.x - a.x) as f64 * dy;
+        let (off_p, off_q) = (off(p), off(q));
+        let (px, py, qx, qy) = (p.x as f64, p.y as f64, q.x as f64, q.y as f64);
+        if turn(a, b, p) != turn(a, b, q) {
+            let r = off_p / (off_p - off_q);
+            stops.push(t(px + r * (qx - px), py + r * (qy - py)));
+        } else if turn(a, b, p) == 0 {
+            stops.extend([t(px, py), t(qx, qy)]);
+        }
+    }
+    stops.retain(|t| (0.0..=1.0).contains(t));
+    stops.sort_by(f64::total_cmp);
+    stops.windows(2).all(|w| {
+        // Rounding to the grid could push the middle of a shorter stretch over the boundary.
+        let mid = 0.5 * (w[0] + w[1]);
+        (w[1] - w[0]) * len2.sqrt() < 2.0
+            || ring_contains_point(
+                ring,
+                Point2Nm::new(
+                    a.x + (mid * dx).round() as i64,
+                    a.y + (mid * dy).round() as i64,
+                ),
+            )
+    })
 }
 
 fn clean_ring(ring: &mut Vec<Point2Nm>) {
@@ -696,5 +803,90 @@ impl Scene {
             ));
         }
         bb
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ring(points: &[(i64, i64)]) -> Vec<Point2Nm> {
+        points.iter().map(|&(x, y)| Point2Nm::new(x, y)).collect()
+    }
+
+    fn polygon(points: &[(i64, i64)]) -> Polygon2Nm {
+        Polygon2Nm {
+            outer: ring(points),
+            holes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn polygons_join_through_an_area_or_an_edge_but_not_a_point() {
+        let square = Polygon2Nm::rect(0, 0, 10, 10);
+        let mut frame = Polygon2Nm::rect(-30, -30, 40, 40);
+        frame
+            .holes
+            .push(ring(&[(0, 0), (0, 10), (10, 10), (10, 0)]));
+        let mut wide_frame = Polygon2Nm::rect(-30, -30, 40, 40);
+        wide_frame
+            .holes
+            .push(ring(&[(-5, -5), (-5, 15), (15, 15), (15, -5)]));
+        for (name, other, joined) in [
+            ("itself", square.clone(), true),
+            ("corner overlap", Polygon2Nm::rect(9, 9, 20, 20), true),
+            ("crossing bar", Polygon2Nm::rect(4, -20, 6, 30), true),
+            ("inside", Polygon2Nm::rect(3, 3, 5, 5), true),
+            (
+                "inscribed",
+                polygon(&[(5, 0), (10, 5), (5, 10), (0, 5)]),
+                true,
+            ),
+            ("one shared edge", Polygon2Nm::rect(10, 2, 20, 8), true),
+            ("frame that fits", frame, true),
+            ("one shared corner", Polygon2Nm::rect(10, 10, 20, 20), false),
+            (
+                "tip on an edge",
+                polygon(&[(10, 5), (20, 0), (20, 9)]),
+                false,
+            ),
+            ("beside", Polygon2Nm::rect(11, 0, 20, 10), false),
+            ("frame with a gap", wide_frame, false),
+        ] {
+            assert_eq!(square.joins(&other), joined, "{name}");
+            assert_eq!(other.joins(&square), joined, "{name}, reversed");
+        }
+    }
+
+    #[test]
+    fn a_line_leaves_a_ring_only_across_a_gap() {
+        // Plate with a slit from the top and a notch whose tip points up.
+        let plate = ring(&[
+            (0, 0),
+            (30, 0),
+            (40, 20),
+            (50, 0),
+            (100, 0),
+            (100, 100),
+            (72, 100),
+            (72, 40),
+            (68, 40),
+            (68, 100),
+            (0, 100),
+        ]);
+        for (name, a, b, inside) in [
+            ("across the slit", (10, 60), (90, 60), false),
+            ("below the slit", (10, 30), (90, 30), true),
+            ("along the end of the slit", (10, 40), (90, 40), true),
+            ("across the notch", (10, 10), (60, 10), false),
+            ("over the tip of the notch", (10, 20), (60, 20), true),
+            ("along an edge", (0, 100), (68, 100), true),
+            ("along the top", (0, 100), (100, 100), false),
+            ("a single point", (5, 5), (5, 5), true),
+        ] {
+            let (a, b) = (Point2Nm::new(a.0, a.1), Point2Nm::new(b.0, b.1));
+            assert_eq!(ring_contains_segment(&plate, a, b), inside, "{name}");
+            assert_eq!(ring_contains_segment(&plate, b, a), inside, "{name}, back");
+        }
     }
 }

@@ -135,8 +135,9 @@ class RsiContext:
     ) -> None:
         self.repo_root = repo_root
         self.pdk_root = pdk_root
-        self.work_dir = work_dir
-        self.out_dir = out_dir
+        # Absolute, because every simulator deck names the files in here.
+        self.work_dir = work_dir.resolve()
+        self.out_dir = out_dir.resolve()
         self.rustems_bin = rustems_bin
         self.rustspice_bin = rustspice_bin
         self.osdi_path = osdi_path
@@ -365,6 +366,7 @@ class RsiContext:
         f_stop: float = 55.0,
         points: int = 3,
     ) -> None:
+        """Write the LNA deck. File names go in as given; SPICE reads relative ones next to the deck."""
         deck = f"""* IHP SG13G2 28 GHz SiGe Cascode LNA + On-Chip GDSII Spirals + 3D Bondwire + 4L KiCad RO4350B PCB + Palace 2.92mm Connector
 .lib "{self.hbt_lib}" hbt_typ
 
@@ -374,13 +376,13 @@ Vport2 p2_src 0 dc 0 ac 0 portnum 2 z0 50
 
 * Input Package & 4L PCB Chain: 2.92mm Palace Connector -> 4L KiCad RO4350B Launch -> 3D JEDEC Gold Bondwire
 Yconn_in p1_src pcb_in_1 file="{self.conn_s2p}"
-Ypcb_in  pcb_in_1 bw_in_1 file="{em_paths['pcb'].resolve()}"
-Ybw_in   bw_in_1  pad_in  file="{em_paths['bw'].resolve()}"
+Ypcb_in  pcb_in_1 bw_in_1 file="{em_paths['pcb']}"
+Ybw_in   bw_in_1  pad_in  file="{em_paths['bw']}"
 
 * Input Matching Network + On-Chip TopMetal2 Base Inductor L_b
 Cpad_in pad_in 0 {p['c_pad_in']:.3f}f
 Cin pad_in lb_in {p['c_in']:.3f}f
-Ylb lb_in b1 file="{em_paths['lb'].resolve()}"
+Ylb lb_in b1 file="{em_paths['lb']}"
 
 * DC Bias Network (Forward-Active Low-Noise SiGe Cascode)
 Vb1 vb1_dc 0 {p['v_b1']:.5f}
@@ -395,10 +397,10 @@ Xq1 c1 b1 e1 0 npn13G2 Nx={int(p['nx'])}
 Xq2 c2 b2 c1 0 npn13G2 Nx={int(p['nx'])}
 
 * On-Chip TopMetal2 Emitter Degeneration Inductor L_e
-Yle e1 0 file="{em_paths['le'].resolve()}"
+Yle e1 0 file="{em_paths['le']}"
 
 * On-Chip TopMetal2 Collector Load Inductor L_c + Broadband Stability Damping + Output Match
-Ylc c2 vcc_ac file="{em_paths['lc'].resolve()}"
+Ylc c2 vcc_ac file="{em_paths['lc']}"
 Cvcc vcc_ac 0 10p
 Rvcc vcc_dc vcc_ac 0.5
 Rdamp c2 vcc_ac {p['r_damp']:.2f}
@@ -406,8 +408,8 @@ Csh_out c2 0 {p['c_sh_out']:.3f}f
 Cout c2 pad_out {p['c_out']:.3f}f
 
 * Output Package & 4L PCB Chain
-Ybw_out   pad_out  pcb_out_1 file="{em_paths['bw'].resolve()}"
-Ypcb_out  pcb_out_1 conn_out_1 file="{em_paths['pcb'].resolve()}"
+Ybw_out   pad_out  pcb_out_1 file="{em_paths['bw']}"
+Ypcb_out  pcb_out_1 conn_out_1 file="{em_paths['pcb']}"
 Yconn_out conn_out_1 p2_src file="{self.conn_s2p}"
 
 .sp lin {points} {f_start:.6g}e9 {f_stop:.6g}e9 1

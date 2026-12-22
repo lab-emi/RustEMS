@@ -7,6 +7,17 @@ Reads a canonical `rustems.scene.v1` JSON, generates a conformal 3D tetrahedral
 mesh via black-box `gmsh`, invokes black-box AWS `palace` (`$RUSTEMS_PALACE` or
 `palace` on `$PATH`), converts `port-S.csv` to Touchstone `.sNp`, and records
 same-host wall-clock time, peak RSS, and physical invariant checks.
+
+`--metal-mode` chooses how thick metal enters the FEM model:
+
+* `3d` (also `3d-si`): the metal volume is cut out and its walls carry the surface
+  impedance of a conductor with the same DC resistance. No mesh inside the metal.
+* `3d-solid`: the metal volume is meshed as a conductor (IC stacks).
+* `sheet`: zero-thickness metal with a surface impedance.
+
+The first two differ by 25 to 37 % in the Q of a TopMetal2 coil, so quote the mode with
+every loss or Q comparison. Stored results named `*.3d-si.palace.*` are mode `3d`; a
+coil's `*.3d.palace.*` next to one is mode `3d-solid`, which had that name at the time.
 """
 from __future__ import annotations
 
@@ -24,6 +35,7 @@ import tempfile
 import time
 
 NM_TO_M = 1.0e-9
+METAL_MODES = {"3d": "3d", "3d-si": "3d", "3d-solid": "3d-solid", "sheet": "sheet"}
 
 
 def find_palace() -> str:
@@ -95,8 +107,9 @@ def build_gmsh_and_palace(
     metal_mode: str = "3d",
     excite_ports: list[int] | None = None,
 ) -> tuple[Path, Path]:
-    if metal_mode not in ("3d", "3d-solid", "sheet"):
-        raise ValueError(f"Unsupported metal_mode '{metal_mode}' (expected '3d', '3d-solid', or 'sheet')")
+    if metal_mode not in METAL_MODES:
+        raise ValueError(f"unsupported metal mode '{metal_mode}'; expected one of {', '.join(METAL_MODES)}")
+    metal_mode = METAL_MODES[metal_mode]
     is_solid_3d = metal_mode == "3d-solid"
     stack = scene["stackup"]
     is_ic = stack["domain"] == "ic"
@@ -1670,7 +1683,7 @@ def run_palace_referee(
     return {
         "scene": scene["name"],
         "referee": "aws-palace",
-        "metal_mode": metal_mode,
+        "metal_mode": METAL_MODES[metal_mode],
         "np": np_ranks,
         "order": order,
         "num_ports": n_ports,
@@ -1686,7 +1699,7 @@ def run_palace_referee(
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__)
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("scene", type=Path, help="Input rustems.scene.v1 JSON file")
     ap.add_argument("--out", type=Path, required=True, help="Output Touchstone .sNp path")
     ap.add_argument("--f-start-ghz", type=float, default=1.0)
@@ -1695,7 +1708,8 @@ def main() -> int:
     ap.add_argument("--np", type=int, default=4, help="MPI ranks for Palace")
     ap.add_argument("--mesh-scale", type=float, default=1.0)
     ap.add_argument("--order", type=int, default=2, help="FEM basis order (1 or 2)")
-    ap.add_argument("--metal-mode", choices=("3d", "3d-solid", "sheet"), default="3d", help="3D extruded cavity, 3D solid volumetric metal, or 2D sheet")
+    ap.add_argument("--metal-mode", choices=tuple(METAL_MODES), default="3d",
+                    help="hollow 3D metal with a surface impedance (`3d`, `3d-si`), meshed metal volume (`3d-solid`), or zero-thickness `sheet`")
     ap.add_argument("--excite-ports", default=None, help="Optional comma-separated 1-based port indices to excite (all other ports remain 50 ohm terminated)")
     args = ap.parse_args()
 

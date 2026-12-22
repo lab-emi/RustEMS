@@ -8492,12 +8492,11 @@ mod tests {
 
     #[test]
     fn rwg_4l_diff_via_pair_is_strictly_passive_at_35ghz() {
-        let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../../.work/rustems-v02-referee/kicad_4l_diff_via_pair.scene.json");
-        if !p.exists() {
-            return;
-        }
-        let scene = Scene::load_json(&p, &ResourceLimits::default()).expect("load");
+        let board = crate::test_boards::board(
+            "kicad_4l_diff_via_pair",
+            rustems_stack::ro4350b_4l_stackup(),
+        );
+        let scene = rustems_geom::crop_scene_to_roi(&board, &[], 1_500_000);
         let mut cfg = SolveConfig::default();
         cfg.sweep.f_start_hz = 35.125e9;
         cfg.sweep.f_stop_hz = 35.125e9;

@@ -32,7 +32,7 @@ use rustems_stack::{
 
 use crate::adjoint::{
     AdjointParam, AdjointParamKind, AdjointSolveOutput, ComplexPair, FdVerificationEntry,
-    FreqParamGradient, ParamGradientReport, WidthAxis, apply_dielectric_thickness_nm,
+    FreqParamGradient, ParamGradientReport, WidthFrame, apply_dielectric_thickness_nm,
     chain_rule_ds_from_dz, chain_rule_tline_2port, extract_zdd_and_dzdd, find_conductor_idx,
     perturb_stackup_for_param,
 };
@@ -973,107 +973,93 @@ fn perturb_conformal_mesh_once(
             let targets = collect_target_shapes(shape_ids)?;
             let id_set: BTreeSet<u32> = shape_ids.iter().copied().collect();
 
-            // Precompute per-target-shape center, width w0, and effective axis
-            let target_meta: Vec<(&rustems_geom::ConductorShape, [f64; 2], f64, bool)> = targets
+            // Centre and width of every target shape.
+            let target_meta: Vec<(&rustems_geom::ConductorShape, [f64; 2], WidthFrame)> = targets
                 .iter()
                 .filter_map(|sh| {
                     let bb = sh.polygon.bbox()?;
                     let cx = 0.5 * ((bb.min_x + bb.max_x) as f64) * NM_TO_M;
                     let cy = 0.5 * ((bb.min_y + bb.max_y) as f64) * NM_TO_M;
-                    let wx = (bb.width_nm() as f64) * NM_TO_M;
-                    let wy = (bb.height_nm() as f64) * NM_TO_M;
-                    let (scale_x, w0) = match axis {
-                        WidthAxis::X => (true, wx),
-                        WidthAxis::Y => (false, wy),
-                        WidthAxis::Transverse => {
-                            if wx <= wy {
-                                (true, wx)
-                            } else {
-                                (false, wy)
-                            }
-                        }
-                    };
-                    Some((*sh, [cx, cy], w0.max(1.0e-9), scale_x))
+                    Some((*sh, [cx, cy], WidthFrame::new(sh, *axis)))
                 })
                 .collect();
+            let is_rotated = |frame: &WidthFrame| frame.v[0] != 0.0 && frame.v[1] != 0.0;
 
-            let find_meta = |x: f64, y: f64| -> Option<([f64; 2], f64, bool)> {
+            // Rectangular cells mesh metal whose outline there is axis-aligned. The edges of a
+            // rotated target are inside other metal in that place, so they move nothing.
+            let find_frame = |x: f64, y: f64, rectangular: bool| -> Option<WidthFrame> {
                 let p_nm =
                     Point2Nm::new((x / NM_TO_M).round() as i64, (y / NM_TO_M).round() as i64);
-                for &(sh, ctr, w0, sx) in &target_meta {
-                    if point_in_shape_tol_nm(p_nm, &sh.polygon) {
-                        return Some((ctr, w0, sx));
-                    }
-                }
-                // Fallback to nearest target shape center for unioned regions
-                target_meta
-                    .iter()
-                    .min_by(|a, b| {
-                        let da = (x - a.1[0]).hypot(y - a.1[1]);
-                        let db = (x - b.1[0]).hypot(y - b.1[1]);
-                        da.total_cmp(&db)
+                let candidates = || {
+                    target_meta
+                        .iter()
+                        .filter(move |(_, _, frame)| !(rectangular && is_rotated(frame)))
+                };
+                candidates()
+                    .find(|(sh, _, _)| point_in_shape_tol_nm(p_nm, &sh.polygon))
+                    // Fallback to nearest target shape center for unioned regions
+                    .or_else(|| {
+                        candidates().min_by(|a, b| {
+                            let da = (x - a.1[0]).hypot(y - a.1[1]);
+                            let db = (x - b.1[0]).hypot(y - b.1[1]);
+                            da.total_cmp(&db)
+                        })
                     })
-                    .map(|&(_, ctr, w0, sx)| (ctr, w0, sx))
+                    .map(|&(_, _, frame)| frame)
             };
+            let shift =
+                |frame: &WidthFrame, x: f64, y: f64| frame.shift(x / NM_TO_M, y / NM_TO_M, delta);
 
-            let mut vert_target: Vec<Option<([f64; 2], f64, bool)>> =
-                vec![None; mesh.vertices.len()];
+            let mut vert_target: Vec<Option<WidthFrame>> = vec![None; mesh.vertices.len()];
             for ci in 0..nc {
                 if !cell_belongs_to_targets(ci, &id_set, &targets) {
                     continue;
                 }
-                let Some((ctr, w0, scale_x)) = find_meta(
-                    base_mesh.cells[ci].centroid[0],
-                    base_mesh.cells[ci].centroid[1],
-                ) else {
+                let [x, y, _] = base_mesh.cells[ci].centroid;
+                let rectangular = matches!(mesh.cells[ci].kind, SurfaceCellKind::Quad { .. });
+                let Some(frame) = find_frame(x, y, rectangular) else {
                     continue;
                 };
-                let scale = 1.0 + delta / w0;
                 active_cells[ci] = true;
                 let cell = &mut mesh.cells[ci];
                 match &mut cell.kind {
                     SurfaceCellKind::Quad { x0, x1, y0, y1, .. } => {
-                        if scale_x {
-                            *x0 = ctr[0] + (*x0 - ctr[0]) * scale;
-                            *x1 = ctr[0] + (*x1 - ctr[0]) * scale;
-                        } else {
-                            *y0 = ctr[1] + (*y0 - ctr[1]) * scale;
-                            *y1 = ctr[1] + (*y1 - ctr[1]) * scale;
-                        }
+                        let low = shift(&frame, *x0, *y0);
+                        let high = shift(&frame, *x1, *y1);
+                        *x0 += low[0];
+                        *y0 += low[1];
+                        *x1 += high[0];
+                        *y1 += high[1];
                         cell.centroid[0] = 0.5 * (*x0 + *x1);
                         cell.centroid[1] = 0.5 * (*y0 + *y1);
                         cell.area = ((*x1 - *x0) * (*y1 - *y0)).abs().max(1.0e-18);
                     }
                     SurfaceCellKind::Tri { verts } => {
                         for &vi in verts.iter() {
-                            if vert_target[vi].is_none() {
-                                vert_target[vi] = Some((ctr, w0, scale_x));
-                            }
+                            vert_target[vi].get_or_insert(frame);
                         }
                     }
                     SurfaceCellKind::Barrel { .. } => {}
                 }
             }
-            for (vi, meta_opt) in vert_target.iter().enumerate() {
-                if let Some((ctr, w0, scale_x)) = *meta_opt {
-                    let scale = 1.0 + delta / w0;
-                    if scale_x {
-                        mesh.vertices[vi][0] = ctr[0] + (mesh.vertices[vi][0] - ctr[0]) * scale;
-                    } else {
-                        mesh.vertices[vi][1] = ctr[1] + (mesh.vertices[vi][1] - ctr[1]) * scale;
-                    }
+            for (vi, frame) in vert_target.iter().enumerate() {
+                if let Some(frame) = frame {
+                    let vertex = &mut mesh.vertices[vi];
+                    let d = shift(frame, vertex[0], vertex[1]);
+                    vertex[0] += d[0];
+                    vertex[1] += d[1];
                     active_verts[vi] = true;
                 }
             }
             for port in &mut mesh.ports {
                 if port.pos_cells.iter().any(|&(c, _)| active_cells[c]) {
-                    if let Some((_, w0, scale_x)) =
-                        find_meta(port.pos_center_m[0], port.pos_center_m[1])
-                    {
-                        // Port width changes when scaling perpendicular to outward_dir
-                        let port_w_is_x = port.outward_dir[1].abs() > 0.5;
-                        if port_w_is_x == scale_x {
-                            port.width_m *= 1.0 + delta / w0;
+                    let [x, y, _] = port.pos_center_m;
+                    if let Some(frame) = find_frame(x, y, false) {
+                        // The port edge follows the width when the current leaves across it.
+                        let along =
+                            port.outward_dir[0] * frame.v[0] + port.outward_dir[1] * frame.v[1];
+                        if along.abs() < 0.5 {
+                            port.width_m *= frame.scale(delta);
                             port_geom_changed = true;
                         }
                     }
@@ -5656,19 +5642,177 @@ pub fn verify_rwg_adjoint_vs_fd(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustems_geom::ResourceLimits;
+    use crate::adjoint::WidthAxis;
+    use crate::test_boards::board;
+
+    const BAR_LENGTH_NM: f64 = 4.0e6;
+
+    fn bar_width() -> AdjointParamKind {
+        AdjointParamKind::ShapeWidth {
+            shape_ids: vec![1, 2],
+            axis: WidthAxis::Transverse,
+        }
+    }
+
+    fn single_frequency(freq_hz: f64) -> SolveConfig {
+        SolveConfig {
+            tier: SolverTier::FullWave,
+            sweep: crate::config::FrequencySweep {
+                f_start_hz: freq_hz,
+                f_stop_hz: freq_hz,
+                num_points: 1,
+                adaptive_afs: false,
+                explicit_freqs_hz: None,
+            },
+            ..SolveConfig::default()
+        }
+    }
+
+    /// Microstrip bars around the given centres, each turned by an angle, with a port at both ends
+    /// of the last one.
+    fn bars(width_nm: f64, bars: &[(f64, [f64; 2])]) -> Scene {
+        use rustems_geom::{ConductorShape, Polygon2Nm, Port, PortKind, PortTerminal, SceneSource};
+        let point = |deg: f64, center: [f64; 2], u: f64, v: f64| {
+            let (s, c) = deg.to_radians().sin_cos();
+            Point2Nm::new(
+                (center[0] + c * u - s * v).round() as i64,
+                (center[1] + s * u + c * v).round() as i64,
+            )
+        };
+        let (l, w) = (0.5 * BAR_LENGTH_NM, 0.5 * width_nm);
+        let &(deg, center) = bars.last().unwrap();
+        Scene {
+            schema: rustems_geom::SCENE_SCHEMA.into(),
+            name: "microstrip_bars".into(),
+            source: SceneSource::Synthetic,
+            stackup: rustems_stack::ro4350b_2l_stackup(),
+            conductors: (1..)
+                .zip(bars)
+                .map(|(id, &(deg, center))| ConductorShape {
+                    id,
+                    net: format!("BAR{id}"),
+                    layer: "F.Cu".into(),
+                    polygon: Polygon2Nm {
+                        outer: [(-l, -w), (l, -w), (l, w), (-l, w)]
+                            .map(|(u, v)| point(deg, center, u, v))
+                            .into(),
+                        holes: Vec::new(),
+                    },
+                    role_override: None,
+                    param_tag: None,
+                })
+                .collect(),
+            vias: Vec::new(),
+            bondwires: Vec::new(),
+            ports: [(1, -l, 180.0), (2, l, 0.0)]
+                .map(|(index, u, out)| Port {
+                    index,
+                    name: format!("P{index}"),
+                    kind: PortKind::Edge,
+                    z0_ohm: 50.0,
+                    positive: PortTerminal {
+                        layer: "F.Cu".into(),
+                        center_nm: point(deg, center, u, 0.0),
+                        width_nm: width_nm as i64,
+                        direction_deg: (deg + out) % 360.0,
+                        net: Some(format!("BAR{}", bars.len())),
+                    },
+                    negative: None,
+                })
+                .into(),
+        }
+    }
+
+    #[test]
+    fn one_width_widens_straight_and_diagonal_bars_across_their_own_axes() {
+        let angles = [0.0_f64, 45.0];
+        let scene = bars(5.0e5, &[(angles[0], [0.0; 2]), (angles[1], [0.0, 5.0e6])]);
+        let mesh = build_rwg_mpie_mesh(&scene, &single_frequency(5.0e9)).unwrap();
+        let step = 1.0e-6;
+        let (wider, ..) = perturb_conformal_mesh_once(&scene, &mesh, &bar_width(), step).unwrap();
+
+        // Extent of the cells of shape `id` along `dir`.
+        let extent = |mesh: &ConformalEmMesh, id: u32, dir: [f64; 2]| {
+            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            for cell in &mesh.cells {
+                if !mesh.regions[cell.region_idx].source_shape_ids.contains(&id) {
+                    continue;
+                }
+                let corners = match cell.kind {
+                    SurfaceCellKind::Quad { x0, x1, y0, y1, .. } => vec![[x0, y0], [x1, y1]],
+                    SurfaceCellKind::Tri { verts } => verts
+                        .map(|v| [mesh.vertices[v][0], mesh.vertices[v][1]])
+                        .into(),
+                    SurfaceCellKind::Barrel { .. } => Vec::new(),
+                };
+                for [x, y] in corners {
+                    lo = lo.min(x * dir[0] + y * dir[1]);
+                    hi = hi.max(x * dir[0] + y * dir[1]);
+                }
+            }
+            hi - lo
+        };
+        for (id, deg) in [(1, angles[0]), (2, angles[1])] {
+            let (s, c) = deg.to_radians().sin_cos();
+            let growth = |dir| (extent(&wider, id, dir) - extent(&mesh, id, dir)) / step;
+            assert!((growth([-s, c]) - 1.0).abs() < 1.0e-4, "width at {deg}");
+            assert!(growth([c, s]).abs() < 1.0e-4, "length at {deg}");
+        }
+    }
+
+    #[test]
+    fn rwg_adjoint_width_of_a_diagonal_bar_matches_resolved_widths() {
+        let solve = |width_nm: f64| {
+            let scene = bars(width_nm, &[(45.0, [0.0; 2])]);
+            let out = crate::rwg_mpie::solve_rwg_mpie(
+                &scene,
+                &single_frequency(5.0e9),
+                DeviceChoice::Cpu,
+            );
+            out.unwrap().network.s_matrices[0].clone()
+        };
+        let (scene, cfg) = (bars(5.2e5, &[(45.0, [0.0; 2])]), single_frequency(5.0e9));
+        let params = [AdjointParam {
+            name: "width".into(),
+            kind: AdjointParamKind::ShapeWidth {
+                shape_ids: vec![1],
+                axis: WidthAxis::Transverse,
+            },
+        }];
+        let out = solve_rwg_with_adjoint(&scene, &cfg, &params, DeviceChoice::Cpu).unwrap();
+        let fd = verify_rwg_adjoint_vs_fd(&scene, &cfg, &params, &out, 1.0e-5).unwrap();
+        assert!(fd[0].passed, "{:.3e}", fd[0].max_s_rel_err);
+
+        let (wide, narrow) = (solve(5.4e5), solve(5.0e5));
+        let ds = &out.gradients[0].per_freq[0].ds_dp[0];
+        let adjoint = Complex64::new(ds.re, ds.im);
+        let resolved = (wide.get(0, 0) - narrow.get(0, 0)) / 4.0e-5;
+        assert!(
+            (adjoint - resolved).norm() < 0.1 * resolved.norm(),
+            "adjoint {adjoint:.1}, re-solved {resolved:.1}"
+        );
+    }
 
     #[test]
     fn rwg_adjoint_coupled_bpf_geometric_and_stackup_match_fd_below_1e5() {
-        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.work/rustems-v02-referee/kicad_28ghz_coupled_bpf.scene.json");
-        let scene = if path.exists() {
-            Scene::load_json(&path, &ResourceLimits::default()).expect("load bpf scene")
-        } else {
-            // Standalone synthetic 3-section coupled-line BPF fallback if .work/ absent
-            build_synthetic_coupled_bpf_scene()
-        };
+        let mut cfg = single_frequency(26.0e9);
+        cfg.sweep.f_stop_hz = 30.0e9;
+        cfg.sweep.num_points = 3;
+        check_coupled_bpf_gradients(&build_synthetic_coupled_bpf_scene(), &cfg);
+    }
 
+    #[test]
+    fn rwg_adjoint_coupled_bpf_board_matches_fd_below_1e5() {
+        let scene = board(
+            "kicad_28ghz_coupled_bpf",
+            rustems_stack::ro4350b_2l_stackup(),
+        );
+        check_coupled_bpf_gradients(&scene, &single_frequency(28.0e9));
+    }
+
+    /// Compares the gradients of resonator shift, width and length, `eps_r` and roughness with
+    /// finite differences.
+    fn check_coupled_bpf_gradients(scene: &Scene, cfg: &SolveConfig) {
         // Pick resonator shapes (not feedlines) so interior WavePort DUT adjoint is exercised!
         let mut res_ids: Vec<u32> = scene
             .conductors
@@ -5734,43 +5878,29 @@ mod tests {
             },
         ];
 
-        let cfg = SolveConfig {
-            tier: SolverTier::FullWave,
-            sweep: crate::config::FrequencySweep {
-                f_start_hz: 26.0e9,
-                f_stop_hz: 30.0e9,
-                num_points: 3,
-                adaptive_afs: false,
-                explicit_freqs_hz: None,
-            },
-            ..SolveConfig::default()
-        };
-
-        let out = solve_rwg_with_adjoint(&scene, &cfg, &params, DeviceChoice::Cpu)
+        let out = solve_rwg_with_adjoint(scene, cfg, &params, DeviceChoice::Cpu)
             .expect("rwg adjoint solve");
         let fd =
-            verify_rwg_adjoint_vs_fd(&scene, &cfg, &params, &out, 1.0e-5).expect("rwg fd verify");
+            verify_rwg_adjoint_vs_fd(scene, cfg, &params, &out, 1.0e-5).expect("rwg fd verify");
         for e in &fd {
             eprintln!(
-                "  BPF RWG adjoint {:18}: rel={:.3e} abs={:.3e} sign={}",
-                e.name, e.max_s_rel_err, e.max_s_abs_err, e.sign_match
+                "  {} RWG adjoint {:18}: rel={:.3e} abs={:.3e} sign={}",
+                scene.name, e.name, e.max_s_rel_err, e.max_s_abs_err, e.sign_match
             );
             assert!(
                 e.passed,
-                "BPF RWG adjoint FD mismatch on '{}': rel={:.3e} abs={:.3e} sign={}",
-                e.name, e.max_s_rel_err, e.max_s_abs_err, e.sign_match
+                "{} RWG adjoint FD mismatch on '{}': rel={:.3e} abs={:.3e} sign={}",
+                scene.name, e.name, e.max_s_rel_err, e.max_s_abs_err, e.sign_match
             );
         }
     }
 
     #[test]
     fn rwg_adjoint_branchline_coupler_4port_matches_fd_below_1e5() {
-        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.work/rustems-v02-referee/kicad_28ghz_branchline_coupler.scene.json");
-        if !path.exists() {
-            return;
-        }
-        let scene = Scene::load_json(&path, &ResourceLimits::default()).expect("load coupler");
+        let scene = board(
+            "kicad_28ghz_branchline_coupler",
+            rustems_stack::ro4350b_2l_stackup(),
+        );
         let params = vec![
             AdjointParam {
                 name: "series_arm_bot_w".into(),

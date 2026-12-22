@@ -2,6 +2,7 @@
 """Phase 2 exit gate verification: Tier-1 PEEC parity vs Analytical + Black-Box AWS Palace + Determinism."""
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import math
@@ -10,12 +11,13 @@ import subprocess
 import sys
 import time
 
-ROOT = Path(__file__).resolve().parents[3]
-MOD = ROOT / "modules/RustEMS"
-BIN = ROOT / ".work/target/RustEMS/release/rustems"
-REF_DIR = ROOT / ".work/rustems-referee"
-OUT_DIR = ROOT / ".work/tmp/phase2"
-GATE_PATH = ROOT / ".work/rustems-gates/phase2.json"
+import harness as h
+
+MOD = h.MOD
+BIN = h.rustems_binary()
+REFEREE = h.Stored("referee")
+OUT_DIR = h.WORK / "tmp/phase2"
+GATE_PATH = h.WORK / "rustems-gates/phase2.json"
 
 
 def parse_snp(path: Path, n_ports: int) -> tuple[list[float], list[list[list[complex]]]]:
@@ -134,8 +136,10 @@ def run_rustems_solve(src: Path, out_snp: Path, f0: float, f1: float, pts: int,
 
 
 def main() -> int:
+    argparse.ArgumentParser(description=__doc__).parse_args()
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    palace_gate = json.loads((ROOT / ".work/rustems-gates/phase0_referee.json").read_text())
+    palace_gate = json.loads(h.Stored("gates").need("phase0_referee.json").read_text())
+    scene_3turn = REFEREE.scene("ihp_ind_3turn_oct", OUT_DIR) or REFEREE.need("ihp_ind_3turn_oct.scene.json")
     report: dict = {"schema": "rusteda.v1", "phase": "phase2_peec", "cases": {}}
 
     ic_cases = [
@@ -146,7 +150,7 @@ def main() -> int:
     ]
 
     for name, gds_path, ports_path, n_ports in ic_cases:
-        ref_snp = REF_DIR / f"{name}.palace.s{n_ports}p"
+        ref_snp = REFEREE.need(f"{name}.palace.s{n_ports}p")
         f_ref, m_ref = parse_snp(ref_snp, n_ports)
         f0, f1, pts = f_ref[0] / 1e9, f_ref[-1] / 1e9, len(f_ref)
         out_snp = OUT_DIR / f"{name}.peec.s{n_ports}p"
@@ -213,7 +217,7 @@ def main() -> int:
     for nt in (1, 4, 12):
         out_det = OUT_DIR / f"ihp_ind_3turn_30pts_{nt}t.s2p"
         env_d, w_ms = run_rustems_solve(
-            REF_DIR / "ihp_ind_3turn_oct.scene.json", out_det, 1.0, 30.0, 30, threads=nt
+            scene_3turn, out_det, 1.0, 30.0, 30, threads=nt
         )
         hashes[f"{nt}T"] = hashlib.sha256(out_det.read_bytes()).hexdigest()
         times_30[f"{nt}T_ms"] = round(w_ms, 2)
@@ -224,13 +228,14 @@ def main() -> int:
     # Overlay export test
     ov_path = OUT_DIR / "ihp_ind_3turn.overlay.json"
     subprocess.run([
-        str(BIN), "overlay", str(REF_DIR / "ihp_ind_3turn_oct.scene.json"),
+        str(BIN), "overlay", str(scene_3turn),
         "--freq-ghz", "10.0", "--out", str(ov_path), "--format", "json"
     ], check=True, capture_output=True)
     ov = json.loads(ov_path.read_text())
     report["overlay"] = {"schema": ov["schema"], "tiles": len(ov["heatmap"]["tiles"])}
     print(f"[overlay] {report['overlay']}")
 
+    GATE_PATH.parent.mkdir(parents=True, exist_ok=True)
     GATE_PATH.write_text(json.dumps(report, indent=2) + "\n")
     return 0
 

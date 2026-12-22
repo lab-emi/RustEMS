@@ -27,7 +27,7 @@ use faer::prelude::SpSolver;
 use num_complex::Complex64;
 use rayon::prelude::*;
 use rusteda_compute::device::DeviceChoice;
-use rustems_geom::{ConductorShape, Point2Nm, Polygon2Nm, Scene};
+use rustems_geom::{ConductorShape, Point2Nm, Polygon2Nm, Scene, ring_contains_segment};
 use rustems_network::{CMat, EmLayoutOverlay, NetworkData, OverlayMarker, OverlayTile, z_to_s};
 use rustems_stack::{
     BoundaryKind, ConductorRole, MU0, NM_TO_M, RoughnessModel, SheetExcitation, Stackup, TWO_PI,
@@ -35,6 +35,7 @@ use rustems_stack::{
 };
 
 use crate::config::{ExecutionDeviceInfo, SolveConfig};
+use crate::dc::Islands;
 use crate::dense_linalg::{FactoredComplexCpu, solve_complex_dense};
 use crate::error::{Result, SolverError};
 use crate::layered_green::{RadialGreenTable, StratifiedMedium};
@@ -320,20 +321,121 @@ impl PeecModel {
     }
 }
 
-/// Builds a conformal stratified PEEC model from a validated [`Scene`].
-/// Attempts to decompose a hole-free, constant-width 0/45/90-degree (or arbitrary-angle) mitered
+/// One piece of a ribbon conductor.
+#[derive(Debug, Clone, PartialEq)]
+struct RibbonCell {
+    /// Rectangle whose first edge is the direction of current flow.
+    rect: [Point2Nm; 4],
+    /// Turns the current past a corner that is cut on its outer side only. Its flow direction
+    /// can be the shorter edge.
+    corner: bool,
+}
+
+/// Piece of a ribbon between two rungs `(l0, r0)` and `(l1, r1)`, which join its two sides.
+struct RibbonPiece {
+    l0: Point2Nm,
+    l1: Point2Nm,
+    r0: Point2Nm,
+    r1: Point2Nm,
+    /// Unit direction of flow, and the width across it.
+    u: [f64; 2],
+    w: f64,
+    len: f64,
+    area2: i128,
+}
+
+impl RibbonPiece {
+    fn is_corner(&self) -> bool {
+        self.l0 == self.l1 || self.r0 == self.r1
+    }
+
+    /// Straight piece between two parallel sides.
+    fn arm(l0: Point2Nm, l1: Point2Nm, r0: Point2Nm, r1: Point2Nm) -> Option<Self> {
+        let cross_i128 = |a: Point2Nm, b: Point2Nm, c: Point2Nm| -> i128 {
+            i128::from(b.x - a.x) * i128::from(c.y - a.y)
+                - i128::from(b.y - a.y) * i128::from(c.x - a.x)
+        };
+        let dlx = (l1.x - l0.x) as f64;
+        let dly = (l1.y - l0.y) as f64;
+        let drx = (r1.x - r0.x) as f64;
+        let dry = (r1.y - r0.y) as f64;
+        let ll = dlx.hypot(dly);
+        let rl = drx.hypot(dry);
+        if ll < 1.0 || rl < 1.0 {
+            return None;
+        }
+        let dot = dlx * drx + dly * dry;
+        let cross = dlx * dry - dly * drx;
+        if dot <= 0.0 || cross.abs() > 3.0e-3 * ll * rl {
+            return None;
+        }
+        let ux = dlx / ll;
+        let uy = dly / ll;
+        let w = ((r0.x - l0.x) as f64) * -uy + ((r0.y - l0.y) as f64) * ux;
+        if !w.is_finite() || w <= 1.0 {
+            return None;
+        }
+        let q = [l0, l1, r1, r0];
+        let area2 = Polygon2Nm::ring_signed_area2(&q);
+        if area2 <= 0 || (0..4).any(|i| cross_i128(q[i], q[(i + 1) % 4], q[(i + 2) % 4]) <= 0) {
+            return None;
+        }
+        Some(Self {
+            l0,
+            l1,
+            r0,
+            r1,
+            u: [ux, uy],
+            w,
+            len: 0.5 * (ll + rl),
+            area2,
+        })
+    }
+
+    /// Triangle at a corner that only one side cuts, with the other side at a single vertex.
+    /// The current crosses it between the midpoints of the two rungs, parallel to the cut.
+    fn corner(l0: Point2Nm, l1: Point2Nm, r0: Point2Nm, r1: Point2Nm) -> Option<Self> {
+        let (cut, area2) = if r0 == r1 {
+            ([l0, l1], Polygon2Nm::ring_signed_area2(&[l0, l1, r0]))
+        } else {
+            ([r0, r1], Polygon2Nm::ring_signed_area2(&[l0, r1, r0]))
+        };
+        let dx = (cut[1].x - cut[0].x) as f64;
+        let dy = (cut[1].y - cut[0].y) as f64;
+        let len = dx.hypot(dy);
+        let w = area2 as f64 / len;
+        if area2 <= 0 || !w.is_finite() || w <= 1.0 {
+            return None;
+        }
+        Some(Self {
+            l0,
+            l1,
+            r0,
+            r1,
+            u: [dx / len, dy / len],
+            w,
+            len: 0.5 * len,
+            area2,
+        })
+    }
+}
+
+/// Decomposes a constant-width (`w_max <= 1.5 * w_min`) single-centerline Manhattan or 45°/octagonal
 /// ribbon polygon (such as a merged multi-turn spiral inductor, transformer winding, or meandered
 /// trace) into strictly orthogonal oriented 4-vertex rectangles along its centerline.
 ///
+/// The two sides of the ribbon are walked together. Where they run in parallel they bound an arm.
+/// Where a chamfer cuts only the outer side of a turn, the sides have unequal vertex counts, and
+/// the triangle between the cut and the inner vertex becomes a corner cell of the same area.
+///
 /// Returns `None` for any 4-vertex shape, polygon with holes, broad plate (`total_len < 1.5 * w`),
-/// or polygon whose exact `i128` signed area does not equal the sum of its trapezoid segments, so
-/// existing 4-vertex scenes and broad ground planes with antipads remain bit-exact unchanged.
-fn try_decompose_ribbon_rects(poly: &Polygon2Nm) -> Option<Vec<[Point2Nm; 4]>> {
-    if !poly.holes.is_empty() || poly.outer.len() < 6 || !poly.outer.len().is_multiple_of(2) {
+/// or polygon whose exact `i128` signed area does not equal the sum of its pieces, so existing
+/// 4-vertex scenes and broad ground planes with antipads remain bit-exact unchanged.
+fn try_decompose_ribbon_rects(poly: &Polygon2Nm) -> Option<Vec<RibbonCell>> {
+    if !poly.holes.is_empty() || poly.outer.len() < 6 {
         return None;
     }
     let n = poly.outer.len();
-    let m = n / 2;
     let raw_area2 = Polygon2Nm::ring_signed_area2(&poly.outer);
     if raw_area2 == 0 {
         return None;
@@ -345,120 +447,99 @@ fn try_decompose_ribbon_rects(poly: &Polygon2Nm) -> Option<Vec<[Point2Nm; 4]>> {
     } else {
         raw_area2
     };
+    let rung = |a: Point2Nm, b: Point2Nm| ((b.x - a.x) as f64).hypot((b.y - a.y) as f64);
 
-    let cross_i128 = |a: Point2Nm, b: Point2Nm, c: Point2Nm| -> i128 {
-        i128::from(b.x - a.x) * i128::from(c.y - a.y)
-            - i128::from(b.y - a.y) * i128::from(c.x - a.x)
-    };
-
-    type RibbonSeg = (
-        Point2Nm,
-        Point2Nm,
-        Point2Nm,
-        Point2Nm,
-        f64,
-        f64,
-        f64,
-        f64,
-        f64,
-    );
-    let mut best: Option<((i128, i128, usize), Vec<RibbonSeg>)> = None;
-
+    // Fewest corner cells first, so a ribbon whose sides pair up exactly never gets one.
+    let mut best: Option<((usize, i128, i128, usize), Vec<RibbonPiece>)> = None;
     for c in 0..n {
-        let mut ok = true;
-        let mut sum_a2: i128 = 0;
+        let left = |i: usize| pts[(c + 1 + i) % n];
+        let right = |j: usize| pts[(c + n - j) % n];
+        let (mut i, mut j) = (0, 0);
+        let mut pieces: Vec<RibbonPiece> = Vec::new();
         let mut w_min = f64::INFINITY;
         let mut w_max = 0.0_f64;
-        let mut total_len = 0.0_f64;
-        let mut segs = Vec::with_capacity(m - 1);
-
-        for k in 0..(m - 1) {
-            let l0 = pts[(c + 1 + k) % n];
-            let l1 = pts[(c + 2 + k) % n];
-            let r0 = pts[(c + n - k) % n];
-            let r1 = pts[(c + n - k - 1) % n];
-
-            let dlx = (l1.x - l0.x) as f64;
-            let dly = (l1.y - l0.y) as f64;
-            let drx = (r1.x - r0.x) as f64;
-            let dry = (r1.y - r0.y) as f64;
-            let ll = dlx.hypot(dly);
-            let rl = drx.hypot(dry);
-            if ll < 1.0 || rl < 1.0 {
-                ok = false;
+        while i + j < n - 2 {
+            let (l0, r0) = (left(i), right(j));
+            if i + j + 2 <= n - 2 {
+                if let Some(arm) = RibbonPiece::arm(l0, left(i + 1), r0, right(j + 1)) {
+                    w_min = w_min.min(arm.w);
+                    w_max = w_max.max(arm.w);
+                    pieces.push(arm);
+                    i += 1;
+                    j += 1;
+                    continue;
+                }
+            }
+            // Only one side has a vertex here. It is the side that leaves the shorter rung.
+            let (l1, r1) = (left(i + 1), right(j + 1));
+            let (next_l, next_r) = (rung(l1, r0), rung(l0, r1));
+            let limit = 1.5 * w_max;
+            if rung(l0, r0) > limit || next_l.min(next_r) > limit {
                 break;
             }
-            let dot = dlx * drx + dly * dry;
-            let cross = dlx * dry - dly * drx;
-            if dot <= 0.0 || cross.abs() > 3.0e-3 * ll * rl {
-                ok = false;
-                break;
-            }
-            let ux = dlx / ll;
-            let uy = dly / ll;
-            let nx = -uy;
-            let ny = ux;
-            let w = ((r0.x - l0.x) as f64) * nx + ((r0.y - l0.y) as f64) * ny;
-            if !w.is_finite() || w <= 1.0 {
-                ok = false;
-                break;
-            }
-            let q = [l0, l1, r1, r0];
-            let qa2 = Polygon2Nm::ring_signed_area2(&q);
-            if qa2 <= 0
-                || cross_i128(q[0], q[1], q[2]) <= 0
-                || cross_i128(q[1], q[2], q[3]) <= 0
-                || cross_i128(q[2], q[3], q[0]) <= 0
-                || cross_i128(q[3], q[0], q[1]) <= 0
-            {
-                ok = false;
-                break;
-            }
-            w_min = w_min.min(w);
-            w_max = w_max.max(w);
-            sum_a2 += qa2;
-            total_len += 0.5 * (ll + rl);
-            segs.push((l0, l1, r0, r1, ux, uy, nx, ny, w));
+            let corner = if next_l < next_r {
+                i += 1;
+                RibbonPiece::corner(l0, l1, r0, r0)
+            } else {
+                j += 1;
+                RibbonPiece::corner(l0, l0, r0, r1)
+            };
+            let Some(corner) = corner else { break };
+            pieces.push(corner);
         }
 
-        if !ok || sum_a2 != tot_a2 || w_max > 1.5 * w_min || total_len < 1.5 * w_max {
+        let ends_in_arms = pieces.first().is_some_and(|p| !p.is_corner())
+            && pieces.last().is_some_and(|p| !p.is_corner());
+        let sum_a2: i128 = pieces.iter().map(|p| p.area2).sum();
+        let total_len: f64 = pieces.iter().map(|p| p.len).sum();
+        if i + j != n - 2
+            || !ends_in_arms
+            || sum_a2 != tot_a2
+            || w_max > 1.5 * w_min
+            || total_len < 1.5 * w_max
+        {
             continue;
         }
         let c1 = (c + 1) % n;
         let key = (
+            pieces.iter().filter(|p| p.is_corner()).count(),
             i128::from(pts[c].x) + i128::from(pts[c1].x),
             i128::from(pts[c].y) + i128::from(pts[c1].y),
             c,
         );
         if best.as_ref().is_none_or(|(bk, _)| key < *bk) {
-            best = Some((key, segs));
+            best = Some((key, pieces));
         }
     }
 
-    let (_, segs) = best?;
-    let last = segs.len() - 1;
-    let mut rects = Vec::with_capacity(segs.len());
-    for (k, (l0, l1, r0, r1, ux, uy, nx, ny, w)) in segs.into_iter().enumerate() {
+    let (_, pieces) = best?;
+    // Two arms that meet at a corner overlap up to its outer vertex, and the mesher trims them
+    // at the miter. An arm next to a corner cell ends where the cell begins.
+    let overlap = |k: usize, next: Option<usize>, a: Point2Nm, b: Point2Nm| {
+        let piece = &pieces[k];
+        if piece.is_corner() || next.is_none_or(|k| pieces[k].is_corner()) {
+            return 0.0;
+        }
+        (0.5 * (((b.x - a.x) as f64) * piece.u[0] + ((b.y - a.y) as f64) * piece.u[1]).abs())
+            .min(0.5 * piece.w)
+    };
+    let mut cells = Vec::with_capacity(pieces.len());
+    for (k, piece) in pieces.iter().enumerate() {
+        let &RibbonPiece { l0, l1, r0, r1, .. } = piece;
+        let [ux, uy] = piece.u;
+        let (nx, ny) = (-uy, ux);
         let m0x = 0.5 * (l0.x as f64 + r0.x as f64);
         let m0y = 0.5 * (l0.y as f64 + r0.y as f64);
         let m1x = 0.5 * (l1.x as f64 + r1.x as f64);
         let m1y = 0.5 * (l1.y as f64 + r1.y as f64);
-        let e0 = if k == 0 {
-            0.0
-        } else {
-            (0.5 * (((r0.x - l0.x) as f64) * ux + ((r0.y - l0.y) as f64) * uy).abs()).min(0.5 * w)
-        };
-        let e1 = if k == last {
-            0.0
-        } else {
-            (0.5 * (((r1.x - l1.x) as f64) * ux + ((r1.y - l1.y) as f64) * uy).abs()).min(0.5 * w)
-        };
+        let e0 = overlap(k, k.checked_sub(1), l0, r0);
+        let e1 = overlap(k, Some(k + 1).filter(|&k| k < pieces.len()), l1, r1);
         let p0x = m0x - e0 * ux;
         let p0y = m0y - e0 * uy;
         let p1x = m1x + e1 * ux;
         let p1y = m1y + e1 * uy;
-        let hw = 0.5 * w;
-        rects.push([
+        let hw = 0.5 * piece.w;
+        let rect = [
             Point2Nm::new(
                 (p0x - hw * nx).round() as i64,
                 (p0y - hw * ny).round() as i64,
@@ -475,60 +556,77 @@ fn try_decompose_ribbon_rects(poly: &Polygon2Nm) -> Option<Vec<[Point2Nm; 4]>> {
                 (p0x + hw * nx).round() as i64,
                 (p0y + hw * ny).round() as i64,
             ),
-        ]);
+        ];
+        cells.push(RibbonCell {
+            rect,
+            corner: piece.is_corner(),
+        });
     }
-    Some(rects)
+    Some(cells)
+}
+
+/// A scene whose ribbon conductors are split into cells.
+struct ExpandedScene {
+    scene: Scene,
+    /// Index of the original conductor behind each conductor of `scene`.
+    source: Vec<usize>,
+    /// Conductors of `scene` that are corner cells.
+    corner: Vec<bool>,
 }
 
 /// Expands decomposable ribbon conductors into per-segment oriented rectangles so PEEC routes them
 /// through `discretize_oriented_quad` (thick-metal volumetric filaments + miter stitching) instead
-/// of the coarse 12x12 general-plane grid. Returns `(None, None)` when nothing needs expansion.
-fn expand_ribbon_conductors(scene: &Scene) -> (Option<Scene>, Option<Vec<usize>>) {
-    let any_candidate = scene.conductors.iter().any(|c| {
-        c.polygon.holes.is_empty()
-            && c.polygon.outer.len() >= 6
-            && c.polygon.outer.len().is_multiple_of(2)
-    });
-    if !any_candidate {
-        return (None, None);
+/// of the coarse 12x12 general-plane grid. Returns `None` when nothing needs expansion.
+fn expand_ribbon_conductors(scene: &Scene) -> Option<ExpandedScene> {
+    let cells: Vec<_> = scene
+        .conductors
+        .iter()
+        .map(|c| try_decompose_ribbon_rects(&c.polygon))
+        .collect();
+    if cells.iter().all(Option::is_none) {
+        return None;
     }
-    let mut expanded_any = false;
-    let mut new_conductors = Vec::with_capacity(scene.conductors.len());
-    let mut orig_map = Vec::with_capacity(scene.conductors.len());
-    let mut next_id = 1u32;
-    for (orig_idx, shape) in scene.conductors.iter().enumerate() {
-        if let Some(rects) = try_decompose_ribbon_rects(&shape.polygon) {
-            expanded_any = true;
-            for rect in rects {
-                let mut seg = shape.clone();
-                seg.id = next_id;
-                seg.polygon = Polygon2Nm {
-                    outer: rect.to_vec(),
-                    holes: Vec::new(),
-                };
-                new_conductors.push(seg);
-                orig_map.push(orig_idx);
-                next_id = next_id.saturating_add(1);
-            }
-        } else {
-            let mut copy = shape.clone();
-            copy.id = next_id;
-            new_conductors.push(copy);
-            orig_map.push(orig_idx);
-            next_id = next_id.saturating_add(1);
+    let mut conductors: Vec<ConductorShape> = Vec::with_capacity(scene.conductors.len());
+    let mut source = Vec::with_capacity(scene.conductors.len());
+    let mut corner = Vec::with_capacity(scene.conductors.len());
+    let mut push = |shape: ConductorShape, orig_idx: usize, is_corner: bool| {
+        let id = conductors.len() as u32 + 1;
+        conductors.push(ConductorShape { id, ..shape });
+        source.push(orig_idx);
+        corner.push(is_corner);
+    };
+    for (orig_idx, (shape, cells)) in scene.conductors.iter().zip(cells).enumerate() {
+        let Some(cells) = cells else {
+            push(shape.clone(), orig_idx, false);
+            continue;
+        };
+        for cell in cells {
+            let mut segment = shape.clone();
+            segment.polygon = Polygon2Nm {
+                outer: cell.rect.to_vec(),
+                holes: Vec::new(),
+            };
+            push(segment, orig_idx, cell.corner);
         }
     }
-    if !expanded_any {
-        return (None, None);
-    }
-    let mut out = scene.clone();
-    out.conductors = new_conductors;
-    (Some(out), Some(orig_map))
+    let mut scene = scene.clone();
+    scene.conductors = conductors;
+    Some(ExpandedScene {
+        scene,
+        source,
+        corner,
+    })
 }
 
+/// Builds a conformal stratified PEEC model from a validated [`Scene`].
+///
+/// Returns `EMS_PEEC_DISCONNECTED` when the mesh would leave drawn metal open.
 pub fn build_peec_model(scene: &Scene, cfg: &SolveConfig) -> Result<PeecModel> {
-    let (expanded_scene, orig_shape_map) = expand_ribbon_conductors(scene);
-    let scene = expanded_scene.as_ref().unwrap_or(scene);
+    let layout = scene;
+    let expanded = expand_ribbon_conductors(layout);
+    let scene = expanded.as_ref().map_or(layout, |e| &e.scene);
+    let is_corner = |shape_idx: usize| expanded.as_ref().is_some_and(|e| e.corner[shape_idx]);
+    let source = |shape_idx: usize| expanded.as_ref().map_or(shape_idx, |e| e.source[shape_idx]);
     let layer_z_em = compute_layer_z_em(&scene.stackup);
     let bottom_is_pec = scene.stackup.bottom_boundary == BoundaryKind::PerfectElectricConductor;
     let z_bot_m = scene
@@ -561,7 +659,9 @@ pub fn build_peec_model(scene: &Scene, cfg: &SolveConfig) -> Result<PeecModel> {
     let total_3d_len_m: f64 = scene
         .conductors
         .iter()
-        .filter_map(|shape| {
+        .enumerate()
+        .filter(|&(shape_idx, _)| !is_corner(shape_idx))
+        .filter_map(|(_, shape)| {
             let li = scene.stackup.conductor_index(&shape.layer)?;
             let cond = &scene.stackup.conductors[li];
             let t_m = (cond.thickness_nm as f64) * NM_TO_M;
@@ -659,6 +759,7 @@ pub fn build_peec_model(scene: &Scene, cfg: &SolveConfig) -> Result<PeecModel> {
                 shape_idx,
                 li,
                 shape,
+                is_corner(shape_idx),
                 z_em,
                 t_m,
                 cond.sigma_s_per_m,
@@ -672,10 +773,12 @@ pub fn build_peec_model(scene: &Scene, cfg: &SolveConfig) -> Result<PeecModel> {
                 &mut branches,
             );
         } else {
+            let drawn = &layout.conductors[source(shape_idx)];
             discretize_general_polygon(
                 shape_idx,
                 li,
-                shape,
+                drawn,
+                is_plane(drawn, cond.role),
                 z_em,
                 t_m,
                 cond.sigma_s_per_m,
@@ -683,13 +786,20 @@ pub fn build_peec_model(scene: &Scene, cfg: &SolveConfig) -> Result<PeecModel> {
                 auto_seg,
                 &mut nodes,
                 &mut branches,
-            );
+            )?;
         }
     }
 
     // 2. Galvanically stitch overlapping shapes on the same layer (mitered corners, T-junctions,
     //    KiCad pad-to-trace joins) WITHOUT double-counting overlapping resistance or capacitance.
-    stitch_same_layer_overlaps(scene, &mut nodes, &mut branches);
+    let owner: Vec<Option<usize>> = nodes.iter().map(|n| n.shape_idx).collect();
+    let merged = stitch_same_layer_overlaps(scene, &mut nodes, &mut branches);
+    let mut nodes_of: Vec<Vec<usize>> = vec![Vec::new(); layout.conductors.len()];
+    for (owner, &node) in owner.into_iter().zip(&merged) {
+        if let Some(shape_idx) = owner {
+            nodes_of[source(shape_idx)].push(node);
+        }
+    }
 
     // 3. Recompute branch geometry after node merging and remove degenerate zero-length branches.
     clean_and_refresh_branches(&nodes, &mut branches);
@@ -1010,6 +1120,10 @@ pub fn build_peec_model(scene: &Scene, cfg: &SolveConfig) -> Result<PeecModel> {
         });
     }
 
+    check_continuity(layout, &nodes_of, nodes.len(), &branches, &ports, &|li| {
+        is_pec_ground_layer(li)
+    })?;
+
     // Identify shared negative-terminal return shapes (e.g., a single Metal1 ground bar carrying
     // physical return current between P1 and P2). Never turn branches on a shared return bar into
     // zero-impedance port ties, which would artificially short-circuit its return inductance/R!
@@ -1083,12 +1197,12 @@ pub fn build_peec_model(scene: &Scene, cfg: &SolveConfig) -> Result<PeecModel> {
         None
     };
 
-    if let Some(map) = &orig_shape_map {
+    if let Some(ExpandedScene { source, .. }) = &expanded {
         for n in &mut nodes {
-            n.shape_idx = n.shape_idx.map(|i| map[i]);
+            n.shape_idx = n.shape_idx.map(|i| source[i]);
         }
         for b in &mut branches {
-            b.shape_idx = b.shape_idx.map(|i| map[i]);
+            b.shape_idx = b.shape_idx.map(|i| source[i]);
         }
     }
 
@@ -1578,6 +1692,92 @@ fn solve_peec_single_freq(
 // Geometry Discretization & Galvanic Overlap Stitching
 // ============================================================================
 
+fn is_plane(shape: &ConductorShape, layer_role: ConductorRole) -> bool {
+    shape.role_override.unwrap_or(layer_role) == ConductorRole::Plane
+}
+
+/// Error for metal that the PEEC mesh would leave open.
+fn disconnected(shape: &ConductorShape, problem: &str) -> SolverError {
+    SolverError::Coded {
+        code: "EMS_PEEC_DISCONNECTED",
+        message: format!(
+            "conductor {} (net '{}') on layer '{}': {problem}; draw it as straight arms that each \
+             end on the metal they join, or solve without bondwires with `--tier full-wave`",
+            shape.id, shape.net, shape.layer
+        ),
+    }
+}
+
+/// Checks that the mesh conducts wherever the drawn metal does. An open in the mesh solves without
+/// complaint, as a broken trace.
+///
+/// Metal of the same layer must join all nodes of a signal conductor, and signal conductors that
+/// overlap. The grid of a plane is coarse by design and may leave a cell on its own, so on a plane
+/// only the port terminals must be joined.
+fn check_continuity(
+    layout: &Scene,
+    nodes_of: &[Vec<usize>],
+    num_nodes: usize,
+    branches: &[PeecBranch],
+    ports: &[PeecPort],
+    is_pec_ground_layer: &dyn Fn(usize) -> bool,
+) -> Result<()> {
+    let mut islands = Islands::new(num_nodes);
+    for b in branches {
+        if let (BranchKind::PlanarBar, Some(end)) = (&b.kind, b.n_end) {
+            islands.join(b.n_start, end);
+        }
+    }
+    let terminals: std::collections::BTreeSet<usize> = ports
+        .iter()
+        .flat_map(|p| p.pos_nodes.iter().chain(&p.neg_nodes))
+        .map(|&(node, _)| node)
+        .collect();
+
+    let mut signals: Vec<(&ConductorShape, usize)> = Vec::new();
+    for (shape, nodes) in layout.conductors.iter().zip(nodes_of) {
+        let Some(li) = layout.stackup.conductor_index(&shape.layer) else {
+            continue;
+        };
+        if is_pec_ground_layer(li) {
+            continue;
+        }
+        let Some(&first) = nodes.first() else {
+            return Err(disconnected(shape, "the mesh misses it"));
+        };
+        if is_plane(shape, layout.stackup.conductors[li].role) {
+            let mut on_plane = nodes.iter().filter(|n| terminals.contains(n));
+            if let Some(&a) = on_plane.next() {
+                let a = islands.root(a);
+                if on_plane.any(|&b| islands.root(b) != a) {
+                    return Err(disconnected(shape, "the mesh leaves its ports apart"));
+                }
+            }
+            continue;
+        }
+        let island = islands.root(first);
+        if nodes.iter().any(|&n| islands.root(n) != island) {
+            return Err(disconnected(
+                shape,
+                "the mesh splits it into separate parts",
+            ));
+        }
+        for &(other, other_island) in &signals {
+            if other_island != island
+                && other.layer == shape.layer
+                && other.polygon.joins(&shape.polygon)
+            {
+                return Err(disconnected(
+                    shape,
+                    &format!("the mesh does not join it to conductor {}", other.id),
+                ));
+            }
+        }
+        signals.push((shape, island));
+    }
+    Ok(())
+}
+
 /// Computes the oriented frame `(origin, u2, v2, len_u, len_v)` of a 4-vertex quad.
 pub(crate) fn oriented_quad_frame(
     shape: &ConductorShape,
@@ -1617,6 +1817,21 @@ pub(crate) fn oriented_quad_frame(
             l01.min(l30).max(l01),
         ))
     }
+}
+
+/// Frame of a corner cell, whose first edge is the direction of current flow at any length.
+fn corner_cell_frame(shape: &ConductorShape) -> Option<([f64; 2], [f64; 2], [f64; 2], f64, f64)> {
+    let [p0, p1, p2, _] = shape.polygon.outer[..] else {
+        return None;
+    };
+    let unit = |a: Point2Nm, b: Point2Nm| {
+        let (a, b) = (a.to_meters(), b.to_meters());
+        let len = (b[0] - a[0]).hypot(b[1] - a[1]);
+        (len > 1.0e-12).then(|| ([(b[0] - a[0]) / len, (b[1] - a[1]) / len], len))
+    };
+    let (u2, len_u) = unit(p0, p1)?;
+    let (v2, len_v) = unit(p1, p2)?;
+    Some((p0.to_meters(), u2, v2, len_u, len_v))
 }
 
 /// Exact Euclidean distance (meters) from 2D point `(x_m, y_m)` to `poly` (`0.0` if inside).
@@ -1818,6 +2033,7 @@ fn discretize_oriented_quad(
     shape_idx: usize,
     layer_idx: usize,
     shape: &ConductorShape,
+    is_corner: bool,
     z_em: f64,
     t_m: f64,
     sigma: f64,
@@ -1830,13 +2046,24 @@ fn discretize_oriented_quad(
     nodes: &mut Vec<PeecNode>,
     branches: &mut Vec<PeecBranch>,
 ) {
-    let Some((origin, u2, v2, len_u, len_v)) = oriented_quad_frame(shape) else {
+    let frame = if is_corner {
+        corner_cell_frame(shape)
+    } else {
+        oriented_quad_frame(shape)
+    };
+    let Some((origin, u2, v2, len_u, len_v)) = frame else {
         return;
     };
     let u_hat = [u2[0], u2[1], 0.0];
     let v_hat = [v2[0], v2[1], 0.0];
 
-    let aspect = len_u / len_v.max(1.0e-12);
+    // The current crosses a corner cell lengthwise however short the cell is, so it is meshed like
+    // the arms it joins and never like a plate.
+    let aspect = if is_corner {
+        f64::INFINITY
+    } else {
+        len_u / len_v.max(1.0e-12)
+    };
     let nu = ((len_u / seg_target).ceil() as usize).clamp(1, 48);
     let is_wide_plane =
         shape.role_override == Some(ConductorRole::Plane) || len_v > 2.0 * seg_target;
@@ -2185,17 +2412,21 @@ fn discretize_oriented_quad(
         interior_anchors.sort_by(f64::total_cmp);
         interior_anchors.dedup_by(|a, b| (*a - *b).abs() <= 1.0e-4 * len_u);
 
-        let (mut u_strip_starts, mut u_strip_ends) = compute_miter_strip_bounds(
-            scene,
-            shape_idx,
-            layer_idx,
-            origin,
-            u2,
-            v2,
-            len_u,
-            len_v,
-            &fil_centers,
-        );
+        let (mut u_strip_starts, mut u_strip_ends) = if is_corner {
+            (vec![0.0; 5], vec![len_u; 5])
+        } else {
+            compute_miter_strip_bounds(
+                scene,
+                shape_idx,
+                layer_idx,
+                origin,
+                u2,
+                v2,
+                len_u,
+                len_v,
+                &fil_centers,
+            )
+        };
         if let Some(&first_a) = interior_anchors.first() {
             for us in &mut u_strip_starts {
                 if *us > 0.85 * first_a {
@@ -2489,7 +2720,7 @@ fn discretize_oriented_quad(
     interior_anchors.sort_by(f64::total_cmp);
     interior_anchors.dedup_by(|a, b| (*a - *b).abs() <= 1.0e-4 * len_u);
 
-    let (mut u_strip_starts, mut u_strip_ends) = if !is_wide_plane && aspect >= 1.5 {
+    let (mut u_strip_starts, mut u_strip_ends) = if !is_wide_plane && !is_corner && aspect >= 1.5 {
         compute_miter_strip_bounds(
             scene,
             shape_idx,
@@ -2767,10 +2998,14 @@ fn discretize_oriented_quad(
     }
 }
 
+/// Meshes any other polygon on a uniform grid of at most 13 x 13 nodes.
+///
+/// That suits planes and pads. A signal conductor with an arm the grid misses is an error.
 fn discretize_general_polygon(
     shape_idx: usize,
     layer_idx: usize,
     shape: &ConductorShape,
+    is_plane: bool,
     z_em: f64,
     t_m: f64,
     sigma: f64,
@@ -2778,14 +3013,14 @@ fn discretize_general_polygon(
     seg_target: f64,
     nodes: &mut Vec<PeecNode>,
     branches: &mut Vec<PeecBranch>,
-) {
+) -> Result<()> {
     let Some(bb) = shape.polygon.bbox() else {
-        return;
+        return Ok(());
     };
     let w_m = (bb.width_nm() as f64) * NM_TO_M;
     let h_m = (bb.height_nm() as f64) * NM_TO_M;
     if w_m <= 1.0e-12 || h_m <= 1.0e-12 {
-        return;
+        return Ok(());
     }
     let mut nx = ((w_m / seg_target).ceil() as usize).clamp(2, 12);
     let mut ny = ((h_m / seg_target).ceil() as usize).clamp(2, 12);
@@ -2851,6 +3086,39 @@ fn discretize_general_polygon(
         }
     }
 
+    // An arm of a signal conductor that is narrower than the pitch can fall between the grid
+    // lines. Then no cell lies within one pitch of its far corners.
+    if !is_plane {
+        let nearby = |at: f64, last: usize| {
+            let first = (at - 1.0 - 1.0e-9).ceil().max(0.0) as usize;
+            first..=((at + 1.0 + 1.0e-9) as usize).min(last)
+        };
+        let missed = shape.polygon.outer.iter().find(|corner| {
+            let [x, y] = corner.to_meters();
+            !nearby((x - x0) / dx, nx)
+                .any(|ix| nearby((y - y0) / dy, ny).any(|iy| cell_id[ix][iy].is_some()))
+        });
+        if let Some(corner) = missed {
+            return Err(disconnected(
+                shape,
+                &format!(
+                    "the mesh misses the part near ({}, {}) nm",
+                    corner.x, corner.y
+                ),
+            ));
+        }
+    }
+    // Neighboring cells on both sides of a gap in the outline are not joined.
+    let joined = |a: &PeecNode, b: &PeecNode| {
+        let at = |n: &PeecNode| {
+            Point2Nm::new(
+                (n.panel_center[0] / NM_TO_M).round() as i64,
+                (n.panel_center[1] / NM_TO_M).round() as i64,
+            )
+        };
+        is_plane || ring_contains_segment(&shape.polygon.outer, at(a), at(b))
+    };
+
     for ix in 0..=nx {
         let cell_dx = if ix == 0 || ix == nx { 0.5 * dx } else { dx };
         for iy in 0..=ny {
@@ -2859,7 +3127,7 @@ fn discretize_general_polygon(
                 continue;
             };
             if ix < nx {
-                if let Some(n1) = cell_id[ix + 1][iy] {
+                if let Some(n1) = cell_id[ix + 1][iy].filter(|&n1| joined(&nodes[n0], &nodes[n1])) {
                     let p0 = nodes[n0].pos;
                     let p1 = nodes[n1].pos;
                     branches.push(PeecBranch {
@@ -2889,7 +3157,7 @@ fn discretize_general_polygon(
                 }
             }
             if iy < ny {
-                if let Some(n1) = cell_id[ix][iy + 1] {
+                if let Some(n1) = cell_id[ix][iy + 1].filter(|&n1| joined(&nodes[n0], &nodes[n1])) {
                     let p0 = nodes[n0].pos;
                     let p1 = nodes[n1].pos;
                     branches.push(PeecBranch {
@@ -2920,19 +3188,22 @@ fn discretize_general_polygon(
             }
         }
     }
+    Ok(())
 }
 
 /// Merges overlapping nodes from distinct polygons on the same stackup layer (e.g. mitered
 /// octagon segments, spiral crossovers, or pad-to-trace joins) so current flows seamlessly
 /// without double-counting miter resistance or capacitance.
+///
+/// Returns the index of each old node among the merged ones.
 fn stitch_same_layer_overlaps(
     scene: &Scene,
     nodes: &mut Vec<PeecNode>,
     branches: &mut Vec<PeecBranch>,
-) {
+) -> Vec<usize> {
     let n = nodes.len();
     if n < 2 {
-        return;
+        return (0..n).collect();
     }
     let mut parent: Vec<usize> = (0..n).collect();
     fn find(parent: &mut [usize], mut i: usize) -> usize {
@@ -3176,6 +3447,7 @@ fn stitch_same_layer_overlaps(
     }
 
     *nodes = new_nodes;
+    old_to_new
 }
 
 fn clean_and_refresh_branches(nodes: &[PeecNode], branches: &mut Vec<PeecBranch>) {
@@ -5050,6 +5322,9 @@ fn orthogonal_unit(d: [f64; 3]) -> [f64; 3] {
         [1.0, 0.0, 0.0]
     }
 }
+
+#[cfg(test)]
+mod continuity;
 
 #[cfg(test)]
 mod tests {

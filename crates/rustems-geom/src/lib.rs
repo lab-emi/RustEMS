@@ -26,4 +26,5 @@ pub use rwg_mesh::{
 pub use types::{
     BBox2Nm, BondwireArch, ConductorShape, Point2Nm, Point3Nm, Polygon2Nm, Port, PortKind,
     PortTerminal, ResourceLimits, SCENE_SCHEMA, Scene, SceneSource, ViaBarrel, ring_contains_point,
+    ring_contains_segment,
 };

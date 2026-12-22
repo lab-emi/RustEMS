@@ -69,19 +69,20 @@ pub fn solve_dc_scattering(
     Ok(project_dc(&network, &ports))
 }
 
-struct Islands(Vec<usize>);
+/// Groups of nodes that metal joins.
+pub(crate) struct Islands(Vec<usize>);
 impl Islands {
-    fn new(n: usize) -> Self {
+    pub(crate) fn new(n: usize) -> Self {
         Self((0..n).collect())
     }
-    fn root(&mut self, mut a: usize) -> usize {
+    pub(crate) fn root(&mut self, mut a: usize) -> usize {
         while self.0[a] != a {
             self.0[a] = self.0[self.0[a]];
             a = self.0[a];
         }
         a
     }
-    fn join(&mut self, a: usize, b: usize) {
+    pub(crate) fn join(&mut self, a: usize, b: usize) {
         let a = self.root(a);
         let b = self.root(b);
         self.0[a.max(b)] = a.min(b);

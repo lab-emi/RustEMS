@@ -20,6 +20,8 @@ mod regression;
 mod remesh;
 mod response;
 
+pub(crate) use remesh::WidthFrame;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -59,7 +61,8 @@ pub enum WidthAxis {
     X,
     /// Expand/contract along the global Y axis around the shape's Y midpoint.
     Y,
-    /// Expand/contract along each node's local transverse `v_hat` (ideal for diagonal/octagonal spirals).
+    /// Expand/contract along the short edge of a four-sided shape at any angle, e.g. a segment of
+    /// an octagonal spiral. Other polygons use the shorter side of their bounding box.
     Transverse,
 }
 
@@ -376,24 +379,25 @@ fn solve_model_with_adjoint(
     let pairs = params
         .iter()
         .map(|p| {
-            if !full_wave && remesh::uses_remesh(&p.kind) {
-                let (_, _, plus, minus, h) = remesh::build_pair(scene, cfg, model, &p.kind)?;
-                Ok(Some(response::Pair::new(plus, minus, h)))
-            } else {
-                Ok(None)
+            if full_wave || !remesh::uses_remesh(&p.kind) {
+                return Ok(Vec::new());
             }
+            Ok(remesh::build_pairs(scene, cfg, model, &p.kind)?
+                .into_iter()
+                .map(|(_, _, plus, minus, h)| response::Pair::new(plus, minus, h))
+                .collect())
         })
-        .collect::<Result<Vec<_>>>()?;
-    let retain = pairs.iter().any(Option::is_some);
+        .collect::<Result<Vec<Vec<_>>>>()?;
+    let retain = pairs.iter().any(|pairs| !pairs.is_empty());
 
     let geom_perturbs: Vec<Option<GeomPerturb>> = params
         .iter()
         .zip(&pairs)
-        .map(|(p, pair)| {
-            if pair.is_some() {
-                Ok(None)
-            } else {
+        .map(|(p, pairs)| {
+            if pairs.is_empty() {
                 build_geom_perturbation(scene, model, &p.kind)
+            } else {
+                Ok(None)
             }
         })
         .collect::<Result<Vec<_>>>()?;
@@ -437,8 +441,8 @@ fn solve_model_with_adjoint(
             .map(|index| {
                 let st = &states[index / n_k];
                 let ki = index % n_k;
-                if let Some(pair) = &pairs[ki] {
-                    return pair.gradient(scene, model, st, rho_min, rho_max);
+                if !pairs[ki].is_empty() {
+                    return response::gradient(&pairs[ki], scene, model, st, rho_min, rho_max);
                 }
                 let dz = eval_dz_port_dp(
                     scene,
@@ -605,8 +609,6 @@ pub fn verify_adjoint_vs_fd(
         let mut sign_ok = true;
 
         // A remeshed oracle uses the same bounds a standalone forward run would select.
-        let (sc_p, sc_m, mod_p, mod_m, h) =
-            build_fd_perturbed_pair(scene, cfg, &model, full_wave, &param.kind)?;
         let bounds = |trial: &PeecModel| {
             if !full_wave && remesh::uses_remesh(&param.kind) {
                 let (_, lo, hi) = compute_model_radial_bounds(trial);
@@ -615,42 +617,41 @@ pub fn verify_adjoint_vs_fd(
                 (rho_min, rho_max, h_scale)
             }
         };
-        let bp = bounds(&mod_p);
-        let bm = bounds(&mod_m);
-        let zl_p = collect_z_bits(&mod_p);
-        let zl_m = collect_z_bits(&mod_m);
+        let forward = |scene: &Scene, trial: &PeecModel, freq_hz: f64| {
+            let (lo, hi, h_scale) = bounds(trial);
+            solve_forward_state(
+                scene,
+                trial,
+                freq_hz,
+                &collect_z_bits(trial),
+                lo,
+                hi,
+                h_scale,
+                full_wave,
+                false,
+                cfg.gpu_crossover_n,
+                false,
+            )
+        };
+        let trials = build_fd_perturbed_pairs(scene, cfg, &model, full_wave, &param.kind)?;
         for (fi, &freq_hz) in freqs.iter().enumerate() {
-            let st_p = solve_forward_state(
-                &sc_p,
-                &mod_p,
-                freq_hz,
-                &zl_p,
-                bp.0,
-                bp.1,
-                bp.2,
-                full_wave,
-                false,
-                cfg.gpu_crossover_n,
-                false,
-            )?;
-            let st_m = solve_forward_state(
-                &sc_m,
-                &mod_m,
-                freq_hz,
-                &zl_m,
-                bm.0,
-                bm.1,
-                bm.2,
-                full_wave,
-                false,
-                cfg.gpu_crossover_n,
-                false,
-            )?;
-            let inv_2h = 0.5 / h;
+            let mut fd_ds = CMat::zeros(np);
+            for (sc_p, sc_m, mod_p, mod_m, h) in &trials {
+                let st_p = forward(sc_p, mod_p, freq_hz)?;
+                let st_m = forward(sc_m, mod_m, freq_hz)?;
+                let inv_2h = 0.5 / h;
+                for (fd, (p, m)) in fd_ds
+                    .data
+                    .iter_mut()
+                    .zip(st_p.s_mat.data.iter().zip(&st_m.s_mat.data))
+                {
+                    *fd += (p - m) * inv_2h;
+                }
+            }
             let adj_ds = &adj_out.gradients[ki].per_freq[fi].ds_dp;
             for r in 0..np {
                 for c in 0..np {
-                    let fd = (st_p.s_mat.get(r, c) - st_m.s_mat.get(r, c)) * inv_2h;
+                    let fd = fd_ds.get(r, c);
                     let a_pair = adj_ds[r * np + c];
                     let adj = Complex64::new(a_pair.re, a_pair.im);
                     let err = (adj - fd).norm();
@@ -2538,88 +2539,45 @@ fn apply_geom_delta(
                     message: format!("shape_ids {shape_ids:?} matched no conductors"),
                 });
             }
-            // Compute per-shape center and baseline width along the requested axis.
-            let mut shape_meta: BTreeMap<usize, ([f64; 2], f64)> = BTreeMap::new();
-            for &si in &sset {
-                let Some(bb) = scene.conductors[si].polygon.bbox() else {
-                    continue;
-                };
-                let cx = 0.5 * ((bb.min_x + bb.max_x) as f64) * NM_TO_M;
-                let cy = 0.5 * ((bb.min_y + bb.max_y) as f64) * NM_TO_M;
-                let wx = (bb.width_nm() as f64) * NM_TO_M;
-                let wy = (bb.height_nm() as f64) * NM_TO_M;
-                let w0 = match axis {
-                    WidthAxis::X => wx,
-                    WidthAxis::Y => wy,
-                    WidthAxis::Transverse => wx.min(wy),
-                }
-                .max(1.0e-9);
-                shape_meta.insert(si, ([cx, cy], w0));
-            }
+            let frames: BTreeMap<usize, WidthFrame> = sset
+                .iter()
+                .map(|&si| (si, WidthFrame::new(&scene.conductors[si], *axis)))
+                .collect();
+            // Whether direction `a` rather than `b` runs across the shape.
+            let across = |a: [f64; 3], b: [f64; 3], v: [f64; 2]| {
+                (a[0] * v[0] + a[1] * v[1]).abs() >= (b[0] * v[0] + b[1] * v[1]).abs()
+            };
             for (i, n) in nodes.iter_mut().enumerate() {
-                let Some(si) = n.shape_idx else { continue };
-                let Some(&(ctr, w0)) = shape_meta.get(&si) else {
+                let Some(frame) = n.shape_idx.and_then(|si| frames.get(&si)) else {
                     continue;
                 };
-                let scale = 1.0 + delta / w0;
-                match axis {
-                    WidthAxis::X => {
-                        n.pos[0] = ctr[0] + (n.pos[0] - ctr[0]) * scale;
-                        n.panel_center[0] = ctr[0] + (n.panel_center[0] - ctr[0]) * scale;
-                        if n.v_hat[0].abs() >= n.u_hat[0].abs() {
-                            n.dv *= scale;
-                        } else {
-                            n.du *= scale;
-                        }
-                    }
-                    WidthAxis::Y => {
-                        n.pos[1] = ctr[1] + (n.pos[1] - ctr[1]) * scale;
-                        n.panel_center[1] = ctr[1] + (n.panel_center[1] - ctr[1]) * scale;
-                        if n.v_hat[1].abs() >= n.u_hat[1].abs() {
-                            n.dv *= scale;
-                        } else {
-                            n.du *= scale;
-                        }
-                    }
-                    WidthAxis::Transverse => {
-                        let rel = [n.pos[0] - ctr[0], n.pos[1] - ctr[1]];
-                        let v_coord = rel[0] * n.v_hat[0] + rel[1] * n.v_hat[1];
-                        let shift = v_coord * (scale - 1.0);
-                        n.pos[0] += shift * n.v_hat[0];
-                        n.pos[1] += shift * n.v_hat[1];
-                        n.panel_center[0] += shift * n.v_hat[0];
-                        n.panel_center[1] += shift * n.v_hat[1];
-                        n.dv *= scale;
-                    }
+                for p in [&mut n.pos, &mut n.panel_center] {
+                    let d = frame.shift(p[0] / NM_TO_M, p[1] / NM_TO_M, delta);
+                    p[0] += d[0];
+                    p[1] += d[1];
+                }
+                if across(n.v_hat, n.u_hat, frame.v) {
+                    n.dv *= frame.scale(delta);
+                } else {
+                    n.du *= frame.scale(delta);
                 }
                 n.area = (n.du * n.dv).max(1.0e-18);
                 active_n[i] = true;
             }
             for (b_idx, br) in branches.iter_mut().enumerate() {
-                let Some(si) = br.shape_idx else { continue };
-                let Some(&(_, w0)) = shape_meta.get(&si) else {
+                let Some(frame) = br.shape_idx.and_then(|si| frames.get(&si)) else {
                     continue;
                 };
-                let scale = 1.0 + delta / w0;
+                let scale = frame.scale(delta);
                 // Scale branch width when perpendicular to width axis (longitudinal branches).
-                let is_long = match axis {
-                    WidthAxis::X => br.perp[0].abs() >= br.dir[0].abs(),
-                    WidthAxis::Y => br.perp[1].abs() >= br.dir[1].abs(),
-                    WidthAxis::Transverse => {
-                        let u_node = &model.nodes[br.n_start];
-                        (br.dir[0] * u_node.u_hat[0] + br.dir[1] * u_node.u_hat[1]).abs() > 0.5
-                    }
-                };
-                if is_long {
+                if across(br.perp, br.dir, frame.v) {
                     let old_w = br.width;
                     br.width *= scale;
                     if let Some(ref mut perim) = br.exposed_perim_m {
                         *perim += br.width - old_w;
                     }
                     // Scale transverse component of volumetric filament offsets symmetrically with trace width!
-                    let u_node = &model.nodes[br.n_start];
-                    let vx = u_node.v_hat[0];
-                    let vy = u_node.v_hat[1];
+                    let [vx, vy] = frame.v;
                     for off in [&mut br.offset_start, &mut br.offset_end] {
                         let ov = off[0] * vx + off[1] * vy;
                         let delta_v = ov * (scale - 1.0);
@@ -2833,16 +2791,30 @@ fn refresh_perturbed_branches(
     }
 }
 
+/// Perturbed scenes and models, and the step `h` of their central difference.
+type PerturbedPair = (Scene, Scene, PeecModel, PeecModel, f64);
+
+/// Independent central differences whose sum is the derivative with respect to `kind`.
+fn build_fd_perturbed_pairs(
+    scene: &Scene,
+    cfg: &SolveConfig,
+    model: &PeecModel,
+    full_wave: bool,
+    kind: &AdjointParamKind,
+) -> Result<Vec<PerturbedPair>> {
+    if !full_wave && remesh::uses_remesh(kind) {
+        return remesh::build_pairs(scene, cfg, model, kind);
+    }
+    build_fd_perturbed_pair(scene, cfg, model, full_wave, kind).map(|pair| vec![pair])
+}
+
 fn build_fd_perturbed_pair(
     scene: &Scene,
     cfg: &SolveConfig,
     model: &PeecModel,
     full_wave: bool,
     kind: &AdjointParamKind,
-) -> Result<(Scene, Scene, PeecModel, PeecModel, f64)> {
-    if !full_wave && remesh::uses_remesh(kind) {
-        return remesh::build_pair(scene, cfg, model, kind);
-    }
+) -> Result<PerturbedPair> {
     match kind {
         AdjointParamKind::StackupThickness { dielectric } => {
             let di = find_dielectric_idx(&scene.stackup, dielectric)?;
@@ -3307,6 +3279,66 @@ mod tests {
                 entry.name, entry.max_s_rel_err, entry.max_s_abs_err, entry.sign_match
             );
         }
+    }
+
+    /// The full-wave solver with bondwires has its own width step.
+    #[test]
+    fn width_gradient_next_to_a_bondwire_does_not_depend_on_the_orientation() {
+        let mut straight = build_10param_test_scene();
+        straight.conductors.truncate(2);
+        straight.vias.clear();
+        let mut turned = straight.clone();
+        let turn = |x: &mut i64, y: &mut i64| {
+            let (u, v) = (*x as f64, *y as f64);
+            let c = std::f64::consts::FRAC_1_SQRT_2;
+            *x = (c * (u - v)).round() as i64;
+            *y = (c * (u + v)).round() as i64;
+        };
+        for shape in &mut turned.conductors {
+            for p in &mut shape.polygon.outer {
+                turn(&mut p.x, &mut p.y);
+            }
+        }
+        for wire in &mut turned.bondwires {
+            for p in [&mut wire.start_nm, &mut wire.end_nm] {
+                turn(&mut p.x, &mut p.y);
+            }
+        }
+        for port in &mut turned.ports {
+            let end = &mut port.positive;
+            turn(&mut end.center_nm.x, &mut end.center_nm.y);
+            end.direction_deg += 45.0;
+        }
+
+        let params = [AdjointParam {
+            name: "trace_width".into(),
+            kind: AdjointParamKind::ShapeWidth {
+                shape_ids: vec![1, 2],
+                axis: WidthAxis::Transverse,
+            },
+        }];
+        let mut cfg = SolveConfig {
+            tier: SolverTier::FullWave,
+            sweep: crate::config::FrequencySweep {
+                f_start_hz: 10.0e9,
+                f_stop_hz: 10.0e9,
+                num_points: 1,
+                adaptive_afs: false,
+                explicit_freqs_hz: None,
+            },
+            ..SolveConfig::default()
+        };
+        // The automatic cell size follows the bounding box, which turns into a larger one.
+        cfg.mesh.max_edge_m = 2.0e-4;
+        let [a, b] = [&straight, &turned].map(|scene| {
+            let out = solve_with_adjoint(scene, &cfg, &params, DeviceChoice::Cpu).unwrap();
+            let ds = &out.gradients[0].per_freq[0].ds_dp[0];
+            Complex64::new(ds.re, ds.im)
+        });
+        assert!(
+            (a - b).norm() < 1.0e-2 * a.norm(),
+            "straight {a:.1}, turned {b:.1}"
+        );
     }
 
     #[test]
