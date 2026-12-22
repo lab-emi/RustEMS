@@ -1148,6 +1148,8 @@ mod tests {
         assert!(!used_cpu);
         #[cfg(target_os = "macos")]
         assert!(used_gpu, "expected Metal GPU double-float ZGEMM");
+        #[cfg(not(target_os = "macos"))]
+        assert!(!used_gpu, "Metal is unavailable on this platform");
         let num: f64 = c_cpu
             .iter()
             .zip(c_gpu.iter())
