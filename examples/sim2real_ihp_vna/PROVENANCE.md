@@ -1,8 +1,8 @@
-# Provenance — `sim2real_ihp_vna` Sim-to-Real Calibration Target
+# Provenance — `sim2real_ihp_vna` Held-out simulated calibration target
 
 - **Target file**: `target_corner_palace_o2.s2p`
 - **Geometry**: `../../fixtures/ic/ihp_ind_1turn_oct.gds` (`../../fixtures/ic/ihp_ind_1turn_oct.ports.json`) — open-source Apache-2.0 1-turn octagonal `TopMetal2` RFIC spiral inductor in the IHP SG13G2 130 nm BiCMOS stackup.
-- **Generator**: Clean-room black-box external 3D FEM referee (**AWS Palace v0.20.0**, Order-2 Nédélec curl-conforming basis functions, `--metal-mode 3d`, conformal Gmsh tetrahedral mesh) invoked strictly via CLI (`../../benchmarks/run_referee.py`).
+- **Generator**: External 3D FEM referee (**AWS Palace v0.20.0**, Order-2 Nédélec curl-conforming basis functions, `--metal-mode 3d`, conformal Gmsh tetrahedral mesh) invoked strictly via CLI (`../../benchmarks/run_referee.py`).
 - **Process Corner Perturbation (Hidden from Nominal Prior)**:
   A physically realistic 6-parameter silicon process-corner shift relative to the nominal `ihp-sg13g2` stackup (`nominal_stackup.json`), held blind during calibration and evaluated on out-of-band held-out frequencies:
   1. Inter-metal dielectric permittivity `SiO2.eps_r`: `4.10 -> 4.75` (`+15.9%`)

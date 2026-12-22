@@ -1,6 +1,6 @@
 [package]
 name = "rustems-frontends"
-description = "Pure-Rust GDSII/OASIS and KiCad .kicad_pcb frontends, port extraction, and format-preserving KiCad back-annotation for RustEMS"
+description = "Rust GDSII/OASIS and KiCad .kicad_pcb frontends, port extraction, and format-preserving KiCad back-annotation for RustEMS"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

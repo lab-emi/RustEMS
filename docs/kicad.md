@@ -1,6 +1,6 @@
 # Native KiCad RF PCB Integration
 
-`RustEMS v0.2` reads, extracts, differentiates, and back-annotates native **KiCad 8/9/10 `.kicad_pcb`** S-expression boards directly in pure Rust — with zero KiCad C++ bindings, zero Python plugins, and zero Gerber/DXF loss of net connectivity or stackup metadata. All v0.2 KiCad fixtures and evolved RSI boards pass black-box **KiCad `10.0.8` `kicad-cli pcb drc`** with `0` violations and `0` unconnected items.
+`RustEMS` reads, extracts, differentiates, and back-annotates native **KiCad 8/9/10 `.kicad_pcb`** S-expression boards directly in Rust — with zero KiCad C++ bindings, no Python plugins, and zero Gerber/DXF loss of net connectivity or stackup metadata. All v0.2 KiCad fixtures and evolved gradient co-design boards pass black-box **KiCad `10.0.8` `kicad-cli pcb drc`** with `0` violations and `0` unconnected items.
 
 ## Supported KiCad `.kicad_pcb` Constructs
 
@@ -12,7 +12,7 @@
 
 ## Verified v0.2 KiCad RF PCB Showcases
 
-1. **28 GHz Edge-Coupled Bandpass Filter Closed-Loop RSI (`examples/kicad_28ghz_bpf_rsi/`)**: Evolves a detuned 4-section `.kicad_pcb` microstrip BPF (`f0 = 25.60 GHz`, `IL(28G) = 34.70 dB`) live via `rustems backannotate` + conformal RWG-MPIE adjoints (`52` iters in `155.0 s`) to **`f0 = 27.98 GHz, BW = 3.59 GHz, IL(28G) = 1.45 dB, RL(28G) = 21.86 dB`** — verified by black-box **KiCad `10.0.8` DRC (`0/0`)**, **3D-extruded AWS Palace Order-2** (`f0 = 27.78 GHz`, `IL = 1.41 dB`, `|ΔS21| = 0.034 dB`), Hamiltonian VF (`-61.59 dB`, `imag_eig_count = 0`), and `100 ns RustSpice .tran`.
+1. **28 GHz Edge-Coupled Bandpass Filter Closed-Loop gradient co-design (`examples/kicad_28ghz_bpf_rsi/`)**: Evolves a detuned 4-section `.kicad_pcb` microstrip BPF (`f0 = 25.60 GHz`, `IL(28G) = 34.70 dB`) live via `rustems backannotate` + conformal RWG-MPIE adjoints (`52` iters in `155.0 s`) to **`f0 = 27.98 GHz, BW = 3.59 GHz, IL(28G) = 1.45 dB, RL(28G) = 21.86 dB`** — verified by black-box **KiCad `10.0.8` DRC (`0/0`)**, **3D-extruded AWS Palace Order-2** (`f0 = 27.78 GHz`, `IL = 1.41 dB`, `|ΔS21| = 0.034 dB`), Hamiltonian VF (`-61.59 dB`, `imag_eig_count = 0`), and `100 ns RustSpice .tran`.
 2. **28 GHz 4-Port Branch-Line Coupler (`fixtures/v02/kicad_28ghz_branchline_coupler.kicad_pcb`)**: Solves `20–36 GHz` in `4.95 s` (`56.1×` vs 3D Palace O2) with `0.28 dB` amplitude balance, `0.74°` quadrature error, `3.15°` max absolute phase error, and `max |ΔS| = 0.0358`.
 3. **16-Port 4-Layer Quad SerDes Bus (`fixtures/v02/kicad_4l_quad_serdes_bus.kicad_pcb`)**: Scales stratified 2D `pFFT` + AAA AFS to `12,188` unknowns in **`9.52 s`** (5 GHz, `1.02 GiB` RSS) and `14,302` unknowns in **`39.63 s`** (51-pt `1–10 GHz`, `1.11 GiB` RSS), matching a 2-lane sheet-metal Palace O2 reference on adjacent-lane crosstalk to `ΔS = 0.0092` (same-lane `ΔS = 0.212`).
 4. **4-Layer Rogers RO4350B/RO4450F 28 GHz LNA Launch (`examples/ihp_28ghz_lna_rsi/`)**: Co-optimized live alongside on-chip GDSII spirals and 3D gold bondwires (`0/0` KiCad DRC, `ΔS21 = 0.0219` vs 3D Palace O2, `482.4×` speedup).
@@ -36,7 +36,7 @@ rustems solve fixtures/v02/kicad_4l_quad_serdes_bus.kicad_pcb \
   --tier full-wave --f-start-ghz 1 --f-stop-ghz 10 --points 51 --afs \
   --out serdes.s16p --format json --timing
 
-# 4. Run the full 28 GHz KiCad BPF closed-loop adjoint RSI + 3D Palace O2 signoff
+# 4. Run the full 28 GHz KiCad BPF closed-loop adjoint gradient co-design + 3D Palace O2 reference check
 python3 examples/kicad_28ghz_bpf_rsi/run_bpf_rsi.py --iters 52
 python3 examples/kicad_28ghz_bpf_rsi/signoff_bpf.py --order 2
 ```

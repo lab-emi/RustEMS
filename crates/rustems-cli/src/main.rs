@@ -130,7 +130,7 @@ impl From<CliLinearMode> for LinearSolverMode {
 #[command(
     name = "rustems",
     version,
-    about = "Pure-Rust 2.5D/3D layered-medium EM extraction & differentiable sensitivity engine for RFICs and KiCad PCBs",
+    about = "2.5D/3D layered-medium EM extraction & differentiable sensitivity engine for RFICs and KiCad PCBs",
     after_help = AFTER_HELP
 )]
 struct Cli {

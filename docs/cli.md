@@ -83,7 +83,7 @@ PEEC contracts changes in branch impedance and panel potential against the nomin
 For external checks, run `adjoint --out-touchstone` on each edited scene with the same sweep and mesh settings and an empty `parameters` array. The export retains 17 significant digits for differencing. The separate `solve` command uses different radial table bounds and can interpolate condensed potentials on short, thick-metal structures.
 
 ### `rustems calibrate <INPUT> --target <TARGET.sNp> --params <CAL_PARAMS.json>`
-Run bounded L-BFGS-B Sim-to-Real stackup/geometry calibration using exact analytical adjoint gradients with automatic train/holdout split (`--holdout-stride`), exporting a calibrated stackup JSON (`--out-stackup`) and holdout RMS verification metrics.
+Run bounded L-BFGS-B simulated-corner stackup/geometry calibration using exact analytical adjoint gradients with automatic train/holdout split (`--holdout-stride`), exporting a calibrated stackup JSON (`--out-stackup`) and holdout RMS verification metrics.
 
 ```sh
 rustems calibrate fixtures/ic/ihp_ind_1turn_oct.gds \

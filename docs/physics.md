@@ -1,6 +1,6 @@
 # Electromagnetic Physics & Adjoint Formulation
 
-`RustEMS v0.2` implements first-principles layered-medium integral-equation physics across two unified, differentiable solver tiers — **3D thick-metal PEEC** and **conformal RWG/rooftop full-wave MPIE + stratified 2D `pFFT`** — sharing one stackup material model, algebraic Hamiltonian passivity engine, and zero-factorization reciprocal adjoint core.
+`RustEMS` implements first-principles layered-medium integral-equation physics across two unified, differentiable solver tiers — **3D thick-metal PEEC** and **conformal RWG/rooftop full-wave MPIE + stratified 2D `pFFT`** — sharing one stackup material model, algebraic Hamiltonian passivity engine, and zero-factorization reciprocal adjoint core.
 
 ## 1. Stratified Media & Material Models (`rustems-stack`)
 

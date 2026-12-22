@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2026 RustEDA contributors
-"""Clean-room black-box external 3D EM referee runner (AWS Palace + Gmsh).
+"""Black-box external 3D EM referee runner (AWS Palace + Gmsh).
 
 Reads a canonical `rustems.scene.v1` JSON, generates a conformal 3D tetrahedral
 mesh via black-box `gmsh`, invokes black-box AWS `palace` (`$RUSTEMS_PALACE` or

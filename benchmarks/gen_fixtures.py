@@ -22,7 +22,7 @@ FIXTURES = ROOT / "fixtures"
 
 
 # ---------------------------------------------------------------------------
-# Minimal clean-room binary GDSII encoder (1 nm DBU, 0.001 um user unit)
+# Minimal binary GDSII encoder (1 nm DBU, 0.001 um user unit)
 # ---------------------------------------------------------------------------
 def _encode_gds_real8(val: float) -> bytes:
     if val == 0.0:
