@@ -46,6 +46,7 @@ jobs:
               if not (package["license"] or package["license_file"]):
                   sys.exit(f"Missing dependency license for {package['name']}")
           PY
+      - run: python3 -B benchmarks/check_fixture_origins.py
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo build --locked --workspace

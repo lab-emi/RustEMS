@@ -1,0 +1,21 @@
+version = 1
+
+# External solver records, layouts and stackups require separate review.
+[[annotations]]
+path = [
+    ".gitignore", ".github/workflows/*", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml",
+    "README.md", "NOTICE", "THIRD_PARTY_NOTICES.md", "crates/**/Cargo.toml", "crates/**/*.rs",
+    "docs/**/*.md", "docs/assets/*.svg", "docs/assets/*.gif", "clippy.toml", "rustfmt.toml",
+    "crates/rustems-solver/src/dense_complex.metal", "benchmarks/*.py", "benchmarks/*.json",
+    "third-party/inputs.csv",
+    "examples/**/*.py", "examples/sim2real_ihp_vna/PROVENANCE.md", "fixtures/analytical/*.json",
+    "fixtures/ic/*.gds", "fixtures/ic/*.json", "fixtures/pcb/*.ports.json",
+    "fixtures/pcb/hostile/malformed_sexpr.kicad_pcb",
+    "fixtures/pcb/hostile/missing_eps_r.kicad_pcb",
+    "fixtures/pcb/hostile/unknown_primitive.kicad_pcb", "fixtures/v02/*.json",
+    "fixtures/v02/*.gds", "examples/ihp_28ghz_lna_rsi/evolved/L_*.gds",
+    "examples/ihp_28ghz_lna_rsi/evolved/L_*.ports.json",
+]
+precedence = "closest"
+SPDX-FileCopyrightText = "2026 RustEDA contributors"
+SPDX-License-Identifier = "Apache-2.0"
