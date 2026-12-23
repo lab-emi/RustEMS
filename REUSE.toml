@@ -15,6 +15,23 @@ path = [
     "fixtures/pcb/hostile/unknown_primitive.kicad_pcb", "fixtures/v02/*.json",
     "fixtures/v02/*.gds", "examples/ihp_28ghz_lna_rsi/evolved/L_*.gds",
     "examples/ihp_28ghz_lna_rsi/evolved/L_*.ports.json",
+    # Project documentation, generated designs and the explicitly licensed target.
+    "examples/sim2real_ihp_vna/README.md",
+    "examples/sim2real_ihp_vna/target_corner_palace_o2.s2p",
+    "examples/kicad_28ghz_bpf_rsi/README.md",
+    "examples/kicad_28ghz_bpf_rsi/bpf_28ghz_detuned.kicad_pcb",
+    "examples/kicad_28ghz_bpf_rsi/bpf_28ghz.ports.json",
+    "examples/ihp_28ghz_lna_rsi/evolved/lna_launch_ro4350b.kicad_pcb",
+    "examples/ihp_28ghz_lna_rsi/evolved/lna_evolved.sp",
+    "fixtures/pcb/hostile/unfilled_zone.kicad_pcb",
+    "fixtures/pcb/ro4350b_2l_diff_coupler.kicad_pcb",
+    "fixtures/pcb/ro4350b_2l_microstrip_gcpw.kicad_pcb",
+    "fixtures/pcb/ro4350b_4l_28ghz_cob_launch.kicad_pcb",
+    "fixtures/pcb/ro4350b_4l_via_transition.kicad_pcb",
+    "fixtures/v02/kicad_28ghz_branchline_coupler.kicad_pcb",
+    "fixtures/v02/kicad_28ghz_coupled_bpf.kicad_pcb",
+    "fixtures/v02/kicad_4l_diff_via_pair.kicad_pcb",
+    "fixtures/v02/kicad_4l_quad_serdes_bus.kicad_pcb",
 ]
 precedence = "closest"
 SPDX-FileCopyrightText = "2026 RustEDA contributors"

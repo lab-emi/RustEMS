@@ -14,13 +14,26 @@ a held-out simulated process condition. It contains no laboratory VNA
 observation. Verify model, material and board data rights before bundling
 these examples.
 
-Run `python3 -B benchmarks/check_fixture_origins.py` to recreate 40 of
-the 53 fixture files and the three evolved inductors with their ports.
-The [check](benchmarks/check_fixture_origins.py) uses the project generators
-and saved inductor parameters. It compares exact bytes in a temporary
-directory. It excludes eight refilled boards, four files of editor state
-and a malformed board with a variable identifier. The check covers no
-solver outputs or upstream permissions for process or material data.
+### Replaying the generators
+
+Run `python3 -B benchmarks/check_fixture_origins.py` from this repository.
+The [check](benchmarks/check_fixture_origins.py) recreates 41 of the 53
+fixture files and 11 example files byte for byte in a temporary directory.
+It restores the UUID names in use before [the rename](https://github.com/lab-emi/RustEMS/commit/0f0e9109824258755163233abf2ad3ab0ed32ffe).
+The example files comprise three inductors and their ports, the bondwire
+scene, the launch board, the LNA deck and the detuned filter board and ports.
+The LNA deck references external models and responses that require separate
+review. Replaying a stack description does not establish material data rights.
+
+Add `--refill` to run the KiCad CLI on eight additional boards. With
+KiCad 10.0.8 the saved boards match except for 78 generated identifiers
+on empty Datasheet and Description fields. The check compares all other
+bytes, including layout coordinates. KiCad warns about legacy zone fill.
+Four editor state files remain outside this check.
+
+The saved optimization summaries round some parameters. They do not
+reproduce the full precision of the launch port widths or the evolved
+filter coordinates. The check excludes both files and all solver responses.
 
 AWS Palace, KiCad and ngspice are external programs. The recorded
 campaigns identify the models and conditions used. Do not infer a grant to
